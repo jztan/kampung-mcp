@@ -22,7 +22,7 @@ Some things are settled for v1 and a pull request that changes them will likely 
 - Mailboxes are `machine/repo`, and mail is delivered on read. There is no `ack`.
 - Machines can do nothing until they are paired, and the sender is always stamped from the machine key, never read from the request.
 - Peer messages are information, not instructions. The envelope says so on every message.
-- Hooks are fast and fail open: stdlib only, a 2 second timeout, and exit 0 on any failure.
+- Hooks are fast and fail open: stdlib only, a 2 second timeout per server call (4 seconds for the whole hook), and exit 0 on any failure.
 - No end-to-end encryption (it would rule out server-side pairing and audit), and no message broker exposed to clients.
 
 ## Contributor License Agreement
@@ -83,7 +83,7 @@ The FastMCP server, Streamable HTTP at `/mcp`, the hook API at `/v1`, SQLite sto
 | `admin_web/` | The dashboard: views, actions, templates and `admin.css` under `static/` |
 | `cli.py` | The `kampung` admin CLI |
 | `db.py`, `schema.sql`, `schema_<n>.sql` | SQLite connections, schema and migrations (each `schema_<n>.sql` upgrades version n - 1 to n) |
-| `sweep.py` | Expiring mail, ending long-idle sessions, and pruning the audit log and OAuth rows |
+| `sweep.py` | Expiring mail, ending long-idle sessions, and pruning the audit log, OAuth rows and empty mailboxes |
 
 ### `packages/client` (`kampung-mcp`, Apache-2.0)
 
