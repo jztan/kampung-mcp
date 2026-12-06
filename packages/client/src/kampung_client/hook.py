@@ -1177,7 +1177,7 @@ def tool_label(tool: str) -> str | None:
         if not server:
             return None
         tool = f"{server} {name}" if name else server
-    if not tool.strip():
+    if _one_line(tool) is None:
         return None
     return _one_line(f"using {tool}")
 
@@ -1901,6 +1901,9 @@ def main(argv: list[str] | None = None, stdin: TextIO | None = None) -> int:
         worker.start()
         worker.join(deadline)
         if worker.is_alive():
+            # Decide once: the worker may still write to the event it holds,
+            # so the turn check and the fallback print below read one copy.
+            event = dict(event)
             if (
                 agent == "codex"
                 and name == "Stop"
