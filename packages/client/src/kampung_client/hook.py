@@ -8,6 +8,7 @@ the agent: every failure is logged and swallowed.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.metadata
 import ipaddress
 import json
@@ -1292,9 +1293,25 @@ def _mark_step_sent(sid: str, body: dict[str, object]) -> None:
         pass  # sent again next time
 
 
+def _clear_waiting(event: Event, clock: _Clock) -> None:
+    sid = str(event["session_id"])
+    if close_dialogs(sid):
+        sync_waiting(sid, clock)
+
+
+def _close_finished(event: Event, clock: _Clock) -> None:
+    sid = str(event["session_id"])
+    if not waiting_dir(sid).is_dir():
+        return
+    key = dialog_key(str(event.get("tool_name", "")), event.get("tool_input"))
+    if close_dialogs(sid, key):
+        sync_waiting(sid, clock)
+
+
 def on_user_prompt(event: Event, clock: _Clock) -> dict[str, object] | None:
     if _agent(event) == "codex":
         mark_turn(str(event["session_id"]))
+    _waiting_step("UserPromptSubmit", lambda: _clear_waiting(event, clock))
     # A turn started by a Channels push also fires UserPromptSubmit, with the
     # notification as the prompt. That is not the user typing, so it must not
     # reset the loop guard.
@@ -1311,6 +1328,123 @@ def on_user_prompt(event: Event, clock: _Clock) -> dict[str, object] | None:
     )
     if "branch" in answer:  # a server before 0.6 does not keep it
         _mark_branch_sent(str(event["session_id"]), branch)
+    return None
+
+
+# Open permission dialogs (Claude Code). PermissionRequest fires when a dialog
+# opens and has no close event, so each one is a file under waiting/<session>/
+# named by a hash of the tool call. PostToolUse of that call, Stop, a new
+# prompt or SessionEnd removes it. The text sent to the server is a step
+# description (never a command's arguments), so it carries no secret.
+
+WAITING_FALLBACK = "a tool call"
+
+
+def waiting_dir(agent_session_id: str) -> Path:
+    return cache_dir() / "waiting" / _wake_name(agent_session_id)
+
+
+def dialog_key(tool_name: str, tool_input: object) -> str:
+    raw = json.dumps([tool_name, tool_input], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode()).hexdigest()[:16]
+
+
+def open_dialog(sid: str, event: Event) -> None:
+    tool = str(event.get("tool_name", ""))
+    key = dialog_key(tool, event.get("tool_input"))
+    folder = waiting_dir(sid)
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    data = {
+        "text": step_from_tool(event) or WAITING_FALLBACK,
+        "tool_name": tool,
+        "key": key,
+        "transcript_path": event.get("transcript_path"),
+        "opened_at": time.time(),
+    }
+    temp = folder / f"{key}.{secrets.token_hex(4)}.tmp"
+    temp.write_text(json.dumps(data))
+    os.replace(temp, folder / f"{key}.json")
+
+
+def close_dialogs(sid: str, key: str | None = None) -> bool:
+    """Remove one dialog (by key) or all of them. True if any file went."""
+    folder = waiting_dir(sid)
+    removed = False
+    try:
+        names = [f"{key}.json"] if key is not None else os.listdir(folder)
+    except OSError:
+        return False
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            (folder / name).unlink()
+            removed = True
+        except OSError:
+            pass
+    return removed
+
+
+def open_dialogs(sid: str) -> list[dict[str, object]]:
+    """The open dialogs, the newest last. Unreadable files are skipped."""
+    found: list[dict[str, object]] = []
+    try:
+        names = sorted(os.listdir(waiting_dir(sid)))
+    except OSError:
+        return found
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            data = json.loads((waiting_dir(sid) / name).read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and isinstance(data.get("text"), str):
+            found.append(data)
+
+    def opened(item: dict[str, object]) -> float:
+        value = item.get("opened_at")
+        return float(value) if isinstance(value, (int, float)) else 0.0
+
+    found.sort(key=opened)
+    return found
+
+
+def _newest_text(sid: str) -> str | None:
+    dialogs = open_dialogs(sid)
+    return str(dialogs[-1]["text"]) if dialogs else None
+
+
+def sync_waiting(sid: str, clock: _Clock) -> None:
+    """Tell the server what the session waits for: the newest open dialog's
+    text, or null. Posts again once if a dialog opened meanwhile. Never
+    registers: a 404 is left alone."""
+    data = read_session_file(sid)
+    if data is None:
+        return
+    path = f"/v1/sessions/{data['session']}/waiting"
+    text = _newest_text(sid)
+    for _ in range(2):
+        api("POST", path, {"what": text}, clock.timeout())
+        latest = _newest_text(sid)
+        if latest == text:
+            return
+        text = latest
+
+
+def _waiting_step(name: str, step: Callable[[], object]) -> None:
+    try:
+        step()
+    except Exception as e:  # noqa: BLE001 - a hook never fails over this
+        _log(name, e)
+
+
+def on_permission_request(event: Event, clock: _Clock) -> None:
+    if _agent(event) == "codex":
+        return None
+    sid = str(event["session_id"])
+    open_dialog(sid, event)
+    sync_waiting(sid, clock)
     return None
 
 
@@ -1371,6 +1505,7 @@ def on_post_tool_use(event: Event, clock: _Clock) -> dict[str, object] | None:
         mark_turn(str(event["session_id"]))  # keeps a long turn from going stale
     path = _nudge_path(event)
     _record_step(event)
+    _waiting_step("PostToolUse", lambda: _close_finished(event, clock))
     if str(event.get("tool_name", "")).startswith("mcp__kampung__"):
         # The agent is already talking to Kampung; whatever it read is handled.
         _save_nudge_state(path, {"checked": time.time(), "notified": None})
@@ -1401,6 +1536,7 @@ def on_post_tool_use(event: Event, clock: _Clock) -> dict[str, object] | None:
 
 def on_stop(event: Event, clock: _Clock) -> dict[str, object] | None:
     result: dict[str, object] | None = None
+    _waiting_step("Stop", lambda: _clear_waiting(event, clock))
     try:
         # The peek runs even when stop_hook_active is set (a turn started by
         # idle wake, or one a block kept going), so that turn's last step and
@@ -1492,6 +1628,7 @@ def on_session_end(event: Event, clock: _Clock) -> None:
     _nudge_path(event).unlink(missing_ok=True)
     end_turn(sid)
     delete_wake_files(sid)
+    shutil.rmtree(waiting_dir(sid), ignore_errors=True)
     data = _session(event)
     # Local cleanup first: if the HTTP call outlives the deadline, the file
     # must not be left behind for an ended session.
@@ -1504,6 +1641,7 @@ HANDLERS: dict[str, Callable[[Event, _Clock], dict[str, object] | None]] = {
     "UserPromptSubmit": on_user_prompt,
     "Stop": on_stop,
     "PostToolUse": on_post_tool_use,
+    "PermissionRequest": on_permission_request,
     "SessionEnd": on_session_end,
     "CwdChanged": on_cwd_changed,
     "FileChanged": on_file_changed,
