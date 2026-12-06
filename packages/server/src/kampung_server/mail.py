@@ -558,7 +558,8 @@ def _bind_owner(
             raise _untyped([f"{peer}#{suffix}"]) if row["seen"] else nobody
         return int(row["id"]), f"{peer}#{suffix}"
     rows = conn.execute(
-        f"SELECT s.id, s.suffix, s.background, s.name, s.branch, s.activity "
+        f"SELECT s.id, s.suffix, s.background, s.name, s.branch, s.activity, "
+        f"s.waiting "
         "FROM sessions s "
         f"WHERE s.mailbox_id = :box AND {bindable} ORDER BY s.id",
         p,
@@ -1409,6 +1410,7 @@ def _label(row: sqlite3.Row) -> str:
             ("name", "name"),
             ("branch", "branch"),
             ("now", "activity"),
+            ("waiting", "waiting"),
         )
         if row[column]
     ]
@@ -1480,6 +1482,12 @@ def list_peers(
                         "now": s.activity,
                         "now_seen": (
                             None if s.activity_at is None else ago(s.activity_at, now)
+                        ),
+                        "waiting": s.waiting,
+                        "waiting_since": (
+                            None
+                            if s.waiting_since is None
+                            else ago(s.waiting_since, now)
                         ),
                         "agent": s.agent,
                         "live": is_live(s, now),

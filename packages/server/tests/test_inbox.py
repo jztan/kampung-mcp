@@ -250,6 +250,8 @@ def test_list_peers_sessions_and_live_flag(
             "branch": None,
             "now": None,
             "now_seen": None,
+            "waiting": None,
+            "waiting_since": None,
             "agent": "claude-code",
             "live": False,
             "background": False,
