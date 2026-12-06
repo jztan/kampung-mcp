@@ -184,3 +184,81 @@ async def test_adapter_runs_reconcile_at_most_every_ten_seconds(
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
+
+def _poller(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, reconcile: Any
+) -> tuple[adapter._WakePoller, list[int], list[float]]:
+    monkeypatch.setattr(adapter, "CHANNEL_POLL", 0.01)
+    monkeypatch.setattr(hook, "reconcile_waiting", reconcile)
+    found = {"agent": "claude-code", "agent_session_id": SID, "session": "2"}
+    resolver = SessionResolver("claude-code", str(tmp_path), wait=0)
+    monkeypatch.setattr(resolver, "target", lambda: found)
+    monkeypatch.setattr(hook, "idle_wake_on", lambda *a: True)
+    p = adapter._WakePoller(resolver, False)
+    gets: list[int] = []
+    sleeps: list[float] = []
+
+    async def get(_: object) -> tuple[dict[str, object], bool]:
+        gets.append(1)
+        return {"wakeable": 0}, False
+
+    monkeypatch.setattr(p.source, "get", get)
+    real_sleep = asyncio.sleep
+
+    async def sleep(delay: float) -> None:
+        sleeps.append(delay)
+        await real_sleep(delay)
+
+    monkeypatch.setattr(adapter.asyncio, "sleep", sleep)
+    return p, gets, sleeps
+
+
+async def test_a_failing_reconcile_does_not_stop_the_wake_check(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, home: Path
+) -> None:
+    def boom(sid: str, now: float) -> bool:
+        raise OSError("disk")
+
+    p, gets, sleeps = _poller(monkeypatch, tmp_path, boom)
+    task = asyncio.get_running_loop().create_task(p._loop())
+    await asyncio.sleep(0.15)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(gets) >= 3
+    assert max(s for s in sleeps if s < 1) <= 0.01  # no backoff
+
+
+async def test_a_blocked_reconcile_does_not_delay_wakes_or_repeat(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, home: Path
+) -> None:
+    import threading
+
+    release = threading.Event()
+    started: list[int] = []
+
+    def slow(sid: str, now: float) -> bool:
+        started.append(1)
+        release.wait(5)
+        return False
+
+    clock = [100.0]
+    p, gets, _ = _poller(monkeypatch, tmp_path, slow)
+    monkeypatch.setattr(
+        adapter,
+        "time",
+        types.SimpleNamespace(monotonic=lambda: clock[0], time=time.time),
+    )
+    task = asyncio.get_running_loop().create_task(p._loop())
+    try:
+        await asyncio.sleep(0.15)
+        clock[0] += 50
+        await asyncio.sleep(0.1)
+        assert len(gets) >= 5
+        assert started == [1]
+    finally:
+        release.set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task

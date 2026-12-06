@@ -1456,10 +1456,13 @@ def dialog_closed(transcript: Path, tool_name: str, key: str) -> bool | None:
             if not isinstance(block, dict):
                 continue
             if obj.get("type") == "assistant" and block.get("type") == "tool_use":
-                if block.get("name") == tool_name and (
-                    dialog_key(tool_name, block.get("input")) == key
+                block_id = block.get("id")
+                if (
+                    isinstance(block_id, str)
+                    and block.get("name") == tool_name
+                    and dialog_key(tool_name, block.get("input")) == key
                 ):
-                    target, closed = str(block.get("id")), False
+                    target, closed = block_id, False
             elif obj.get("type") == "user" and block.get("type") == "tool_result":
                 if target is not None and block.get("tool_use_id") == target:
                     closed = True
