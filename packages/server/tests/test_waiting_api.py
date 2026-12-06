@@ -87,18 +87,15 @@ def test_waiting_ended_session_409(client: TestClient, machines: Machines) -> No
     assert r.status_code == 409 and r.json()["error"] == "session_ended"
 
 
-def test_waiting_shares_the_human_turn_limit(
-    client: TestClient, machines: Machines
-) -> None:
+def test_waiting_has_its_own_limit(client: TestClient, machines: Machines) -> None:
     key = machines["laptop"][1]
     sid = _register(client, key)
-    codes = [_post(client, sid, key, json={"what": "x"}).status_code for _ in range(30)]
-    codes += [
-        client.post(f"/v1/sessions/{sid}/human-turn", headers=bearer(key)).status_code
-        for _ in range(30)
-    ]
+    codes = [_post(client, sid, key, json={"what": "x"}).status_code for _ in range(60)]
     assert codes == [200] * 60
     assert _post(client, sid, key, json={"what": "x"}).status_code == 429
+    # Approvals never spend a typed prompt's budget.
+    turn = client.post(f"/v1/sessions/{sid}/human-turn", headers=bearer(key))
+    assert turn.status_code == 200
 
 
 def test_waiting_is_not_audited(

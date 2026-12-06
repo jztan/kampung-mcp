@@ -23,6 +23,31 @@ def test_send_to_a_waiting_session_says_so(
     assert r.wake is True and r.note == "waiting_for_approval"
     assert r.hint and "Deploy staging" in r.hint
     assert "6 min" in r.hint and "tell your user" in r.hint
+    assert "has not finished it" in r.hint and "if it was approved" in r.hint
+
+
+def test_waiting_hint_quotes_the_text(
+    conn: sqlite3.Connection, make_session: MakeSession, clock: FakeClock
+) -> None:
+    a = make_session("laptop", "api")
+    t = make_session("desktop", "blog")
+    sessions.set_waiting(conn, t.id, 'Run "rm") now', clock.now())
+    r = send(conn, a, "desktop/blog", "x", None, clock.now())
+    assert r.hint and '("Run \\"rm\\") now")' in r.hint
+
+
+def test_waiting_hint_keeps_the_budget_hint(
+    conn: sqlite3.Connection, make_session: MakeSession, clock: FakeClock
+) -> None:
+    a = make_session("laptop", "api")
+    t = make_session("desktop", "blog")
+    for _ in range(G.pair_size - 3):
+        send(conn, a, "desktop/blog", "x", None, clock.now())
+    sessions.set_waiting(conn, t.id, "Edit file", clock.now())
+    r = send(conn, a, "desktop/blog", "y", None, clock.now())
+    assert r.note == "waiting_for_approval" and r.hint
+    assert "Edit file" in r.hint and "2 quick wakes left" in r.hint
+    assert r.hint.index("Edit file") < r.hint.index("quick wakes left")
 
 
 def test_no_note_when_one_target_is_working(

@@ -610,13 +610,18 @@ def _decide(
         waiting = _all_waiting(conn, sender.id, target_box, target_session, now)
         if waiting is not None:
             name = f"{peer}#{waiting['suffix']}" if target_session is not None else peer
+            what = json.dumps(waiting["waiting"], ensure_ascii=False)
+            held = (
+                f"{name} asked its user to approve a step ({what}) "
+                f"{age(waiting['waiting_since'], now)} ago and has not finished "
+                "it: it is waiting for the user, or running the step if it was "
+                "approved. Your message waits and is read when the step is "
+                "done. If this is urgent, tell your user."
+            )
             return replace(
                 d,
                 note="waiting_for_approval",
-                hint=f"{name} is waiting for its user to approve a step "
-                f"({waiting['waiting']}, for {age(waiting['waiting_since'], now)}). "
-                "Your message waits and is read when the user answers. "
-                "If this is urgent, tell your user.",
+                hint=f"{held} {d.hint}" if d.hint else held,
             )
     if not d.wake or not _background_only(
         conn, sender.id, target_box, target_session, now

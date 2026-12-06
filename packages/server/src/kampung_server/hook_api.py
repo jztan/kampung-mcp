@@ -267,7 +267,7 @@ def register_hook_routes(mcp: FastMCP, deps: ServerDeps) -> None:
             conn: sqlite3.Connection, machine: Machine, b: dict[str, Any]
         ) -> dict[str, Any]:
             now = deps.clock()
-            deps.human_turn_limiter.check(machine.id, now)
+            deps.waiting_limiter.check(machine.id, now)
             s = sessions.resolve(conn, machine, _session_id(request), now)
             what = b.get("what")
             with db.transaction(conn):
