@@ -323,3 +323,75 @@ def test_a_404_never_registers(home: Path) -> None:
     server.shutdown()
     assert r.returncode == 0 and r.stdout == ""
     assert seen == ["POST /v1/sessions/7/waiting"]
+
+
+def ask_sub(tool_input: object, agent_id: str = "ag1") -> None:
+    event = {
+        "hook_event_name": "PermissionRequest",
+        "session_id": SID,
+        "tool_name": "Bash",
+        "tool_input": tool_input,
+        "agent_id": agent_id,
+    }
+    hook.main([], stdin=io.StringIO(json.dumps(event)))
+
+
+def test_dialog_files_record_the_agent_id(posts: Posts) -> None:
+    ask("PermissionRequest", "Bash", bash("Main"))
+    ask_sub(bash("Sub"))
+    by_text = {d["text"]: d.get("agent_id") for d in hook.open_dialogs(SID)}
+    assert by_text == {"Main": None, "Sub": "ag1"}
+
+
+def test_stop_leaves_a_subagent_dialog_and_posts_no_null(posts: Posts) -> None:
+    ask_sub(bash("Sub"))
+    posts.calls.clear()
+    ask("Stop", "", None)
+    assert [d["text"] for d in hook.open_dialogs(SID)] == ["Sub"]
+    assert ("/v1/sessions/7/waiting", {"what": None}) not in posts.calls
+    assert [c for c in posts.calls if c[0].endswith("/waiting")] == []
+
+
+def test_stop_removes_the_main_dialog_and_posts_the_subagent_text(
+    posts: Posts,
+) -> None:
+    ask_sub(bash("Sub"))
+    ask("PermissionRequest", "Bash", bash("Main"))
+    posts.calls.clear()
+    ask("Stop", "", None)
+    assert [d["text"] for d in hook.open_dialogs(SID)] == ["Sub"]
+    waiting = [c for c in posts.calls if c[0].endswith("/waiting")]
+    assert waiting == [("/v1/sessions/7/waiting", {"what": "Sub"})]
+
+
+def test_a_typed_prompt_keeps_a_subagent_dialog_and_reposts_it(posts: Posts) -> None:
+    ask_sub(bash("Sub"))
+    ask("PermissionRequest", "Bash", bash("Main"))
+    posts.calls.clear()
+    prompt("go on")
+    assert [d["text"] for d in hook.open_dialogs(SID)] == ["Sub"]
+    assert [c[0] for c in posts.calls] == [
+        "/v1/sessions/7/human-turn",
+        "/v1/sessions/7/waiting",
+    ]
+    assert posts.calls[-1][1] == {"what": "Sub"}
+
+
+def test_a_wake_prompt_keeps_a_subagent_dialog(posts: Posts) -> None:
+    ask_sub(bash("Sub"))
+    posts.calls.clear()
+    prompt(hook.WAKE_PREFIX + " mail")
+    assert [d["text"] for d in hook.open_dialogs(SID)] == ["Sub"]
+    assert ("/v1/sessions/7/waiting", {"what": None}) not in posts.calls
+
+
+def test_a_legacy_dialog_without_agent_id_counts_as_main(posts: Posts) -> None:
+    ask("PermissionRequest", "Bash", bash("Old"))
+    for f in hook.waiting_dir(SID).glob("*.json"):
+        data = json.loads(f.read_text())
+        data.pop("agent_id", None)
+        f.write_text(json.dumps(data))
+    posts.calls.clear()
+    ask("Stop", "", None)
+    assert hook.open_dialogs(SID) == []
+    assert ("/v1/sessions/7/waiting", {"what": None}) in posts.calls

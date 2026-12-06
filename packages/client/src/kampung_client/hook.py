@@ -1295,7 +1295,7 @@ def _mark_step_sent(sid: str, body: dict[str, object]) -> None:
 
 def _clear_waiting(event: Event, clock: _Clock) -> None:
     sid = str(event["session_id"])
-    if close_dialogs(sid):
+    if close_dialogs(sid, main_only=True):
         sync_waiting(sid, clock)
 
 
@@ -1330,9 +1330,14 @@ def on_user_prompt(event: Event, clock: _Clock) -> dict[str, object] | None:
     if "branch" in answer:  # a server before 0.6 does not keep it
         _mark_branch_sent(str(event["session_id"]), branch)
     # The server's human-turn cleared the waiting state, so only the local
-    # files go. Left in place when human-turn failed: Stop or the adapter's
-    # reconcile clears them and tells the server.
-    shutil.rmtree(waiting_dir(str(event["session_id"])), ignore_errors=True)
+    # files go. A background subagent's dialog outlives the turn: it stays,
+    # and the server is told about it again.
+    sid = str(event["session_id"])
+    close_dialogs(sid, main_only=True)
+    if open_dialogs(sid):
+        _waiting_step("UserPromptSubmit", lambda: sync_waiting(sid, clock))
+    else:
+        shutil.rmtree(waiting_dir(sid), ignore_errors=True)
     return None
 
 
@@ -1364,12 +1369,18 @@ def open_dialog(sid: str, event: Event) -> None:
         "text": step_from_tool(event) or WAITING_FALLBACK,
         "tool_name": tool,
         "key": key,
+        "agent_id": _agent_id(event),
         "transcript_path": _dialog_transcript(event),
         "opened_at": time.time(),
     }
     temp = folder / f"{key}.{secrets.token_hex(4)}.tmp"
     temp.write_text(json.dumps(data))
     os.replace(temp, folder / f"{key}.json")
+
+
+def _agent_id(event: Event) -> str | None:
+    agent_id = event.get("agent_id")
+    return agent_id if isinstance(agent_id, str) and agent_id else None
 
 
 def _dialog_transcript(event: Event) -> object:
@@ -1383,8 +1394,10 @@ def _dialog_transcript(event: Event) -> object:
     return path
 
 
-def close_dialogs(sid: str, key: str | None = None) -> bool:
-    """Remove one dialog (by key) or all of them. True if any file went."""
+def close_dialogs(sid: str, key: str | None = None, main_only: bool = False) -> bool:
+    """Remove one dialog (by key) or all of them. With main_only, keep the
+    subagents' dialogs: a file without agent_id (written before the field
+    existed) counts as the main agent's. True if any file went."""
     folder = waiting_dir(sid)
     removed = False
     try:
@@ -1395,11 +1408,21 @@ def close_dialogs(sid: str, key: str | None = None) -> bool:
         if not name.endswith(".json"):
             continue
         try:
+            if main_only and _is_subagent(folder / name):
+                continue
             (folder / name).unlink()
             removed = True
         except OSError:
             pass
     return removed
+
+
+def _is_subagent(path: Path) -> bool:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and isinstance(data.get("agent_id"), str)
 
 
 def open_dialogs(sid: str) -> list[dict[str, object]]:
