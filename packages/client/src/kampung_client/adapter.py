@@ -796,6 +796,7 @@ class _WakePoller(Middleware):
         self.task: asyncio.Task[None] | None = None
         self._missed: set[str] = set()  # sessions whose unconfirmed wake is logged
         self.source = PeekSource()
+        self._reconcile: asyncio.Task[None] | None = None
 
     async def on_message(self, context: MiddlewareContext[Any], call_next: Any) -> Any:
         ctx = context.fastmcp_context
@@ -858,10 +859,20 @@ class _WakePoller(Middleware):
                 )
             )
 
+    async def _reconcile_waiting(self, sid: str) -> None:
+        """Detached from the wake loop: a slow or failing reconcile never
+        delays a wake or sets its backoff."""
+        try:
+            await asyncio.to_thread(hook.reconcile_waiting, sid, time.time())
+        except Exception as e:  # noqa: BLE001 - logged, never fatal
+            hook.log_from_adapter("waiting", e)
+
     async def poll(self) -> None:
         try:
             await self._loop()
         finally:
+            if self._reconcile is not None:
+                self._reconcile.cancel()  # not awaited: it must not hang shutdown
             # A stream left open outlives the loop and holds the event loop
             # at shutdown (it hung Windows CI).
             await self.source.close()
@@ -871,10 +882,26 @@ class _WakePoller(Middleware):
         watching: object = None
         failing = False
         delay = CHANNEL_POLL
+        reconciled: float | None = None
         while True:
             waited = False
             try:
                 found = await asyncio.to_thread(self.resolver.target)
+                sid = found.get("agent_session_id") if found else None
+                if (
+                    found is not None
+                    and found.get("agent") == "claude-code"
+                    and isinstance(sid, str)
+                    and (
+                        reconciled is None
+                        or time.monotonic() - reconciled >= hook.RECONCILE_INTERVAL
+                    )
+                    and (self._reconcile is None or self._reconcile.done())
+                ):
+                    reconciled = time.monotonic()
+                    self._reconcile = asyncio.get_running_loop().create_task(
+                        self._reconcile_waiting(sid)
+                    )
                 by_file = found is not None and hook.idle_wake_on(
                     str(found.get("agent")), found.get("agent_session_id")
                 )

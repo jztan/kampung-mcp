@@ -1,0 +1,397 @@
+import io
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from client_testlib import run_hook, write_config
+from kampung_client import hook
+
+SID = "cc-1"
+
+
+class Posts:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, object] | None]] = []
+
+    def __call__(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, object] | None = None,
+        timeout: float = 2.0,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, object]]:
+        self.calls.append((path, body))
+        return 200, {}
+
+
+@pytest.fixture
+def posts(monkeypatch: pytest.MonkeyPatch, home: Path) -> Posts:
+    fake = Posts()
+    monkeypatch.setattr(hook, "api", fake)
+    write_config(home, "http://127.0.0.1:1", "k")
+    hook.write_session_file(SID, {"session": "7", "mailbox": "laptop/api"})
+    return fake
+
+
+def ask(name: str, tool: str, tool_input: object, *args: str) -> None:
+    event = {
+        "hook_event_name": name,
+        "session_id": SID,
+        "tool_name": tool,
+        "tool_input": tool_input,
+    }
+    hook.main(list(args), stdin=io.StringIO(json.dumps(event)))
+
+
+def bash(description: str) -> dict[str, object]:
+    return {"command": "make deploy", "description": description}
+
+
+def test_permission_request_writes_a_dialog_and_posts_its_description(
+    posts: Posts, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ask("PermissionRequest", "Bash", bash("Deploy staging"))
+    assert len(list(hook.waiting_dir(SID).glob("*.json"))) == 1
+    assert posts.calls == [("/v1/sessions/7/waiting", {"what": "Deploy staging"})]
+    assert capsys.readouterr().out == ""
+
+
+def test_permission_request_never_sends_the_command(posts: Posts, home: Path) -> None:
+    secret = "curl -H 'Authorization: Bearer sk-live-abc' https://x"
+    ask("PermissionRequest", "Bash", {"command": secret})
+    assert posts.calls == [("/v1/sessions/7/waiting", {"what": "running curl"})]
+    assert "sk-live-abc" not in json.dumps(posts.calls)
+    for f in hook.waiting_dir(SID).iterdir():
+        assert "sk-live-abc" not in f.read_text()
+
+
+def test_unknown_tool_input_posts_a_tool_call(posts: Posts) -> None:
+    ask("PermissionRequest", "mcp__other__thing", {"x": 1})
+    assert posts.calls == [("/v1/sessions/7/waiting", {"what": "a tool call"})]
+
+
+def test_codex_permission_request_is_a_noop(posts: Posts) -> None:
+    ask("PermissionRequest", "Bash", bash("Deploy"), "--agent", "codex")
+    assert not hook.waiting_dir(SID).exists()
+    assert posts.calls == []
+
+
+def test_post_tool_use_removes_only_the_matching_dialog(posts: Posts) -> None:
+    ask("PermissionRequest", "Bash", bash("First"))
+    ask("PermissionRequest", "Bash", bash("Second"))
+    posts.calls.clear()
+    ask("PostToolUse", "Bash", bash("Second"))
+    assert [d["text"] for d in hook.open_dialogs(SID)] == ["First"]
+    waits = [c for c in posts.calls if c[0].endswith("/waiting")]
+    assert waits == [("/v1/sessions/7/waiting", {"what": "First"})]
+
+
+def prompt(text: str) -> None:
+    event = {"hook_event_name": "UserPromptSubmit", "session_id": SID, "prompt": text}
+    hook.main([], stdin=io.StringIO(json.dumps(event)))
+
+
+def test_stop_removes_all_and_posts_null(posts: Posts) -> None:
+    ask("PermissionRequest", "Bash", bash("First"))
+    ask("PermissionRequest", "Bash", bash("Second"))
+    posts.calls.clear()
+    ask("Stop", "", None)
+    assert hook.open_dialogs(SID) == []
+    assert ("/v1/sessions/7/waiting", {"what": None}) in posts.calls
+
+
+def test_a_wake_prompt_removes_all_and_posts_null(posts: Posts) -> None:
+    ask("PermissionRequest", "Bash", bash("First"))
+    posts.calls.clear()
+    prompt(hook.WAKE_PREFIX + " mail")
+    assert hook.open_dialogs(SID) == []
+    assert ("/v1/sessions/7/waiting", {"what": None}) in posts.calls
+
+
+def test_a_typed_prompt_removes_all_without_a_waiting_post(posts: Posts) -> None:
+    ask("PermissionRequest", "Bash", bash("First"))
+    assert (hook.waiting_dir(SID) / ".posted").exists()
+    posts.calls.clear()
+    prompt("go on")
+    assert hook.open_dialogs(SID) == []
+    assert not (hook.waiting_dir(SID) / ".posted").exists()
+    assert [c[0] for c in posts.calls] == ["/v1/sessions/7/human-turn"]
+
+
+def test_sync_records_what_it_posted(posts: Posts) -> None:
+    ask("PermissionRequest", "Bash", bash("Deploy staging"))
+    posted = json.loads((hook.waiting_dir(SID) / ".posted").read_text())
+    assert posted == {"what": "Deploy staging"}
+    assert [d["text"] for d in hook.open_dialogs(SID)] == ["Deploy staging"]
+    ask("PostToolUse", "Bash", bash("Deploy staging"))
+    assert not (hook.waiting_dir(SID) / ".posted").exists()
+
+
+def test_a_refused_post_is_logged_and_not_recorded(
+    monkeypatch: pytest.MonkeyPatch, home: Path
+) -> None:
+    write_config(home, "http://127.0.0.1:1", "k")
+    hook.write_session_file(SID, {"session": "7"})
+    monkeypatch.setattr(hook, "api", lambda *a, **k: (429, {"error": "slow down"}))
+    ask("PermissionRequest", "Bash", bash("Deploy staging"))
+    assert not (hook.waiting_dir(SID) / ".posted").exists()
+    log = (hook.cache_dir() / "hooks.log").read_text().splitlines()
+    assert len(log) == 1 and "HTTP 429" in log[0] and "/waiting" in log[0]
+
+
+def test_a_subagent_dialog_reads_the_subagent_transcript(
+    posts: Posts, tmp_path: Path
+) -> None:
+    main = tmp_path / "abc.jsonl"
+    event = {
+        "hook_event_name": "PermissionRequest",
+        "session_id": SID,
+        "tool_name": "Bash",
+        "tool_input": bash("Deploy"),
+        "transcript_path": str(main),
+        "agent_id": "a1b2",
+    }
+    hook.main([], stdin=io.StringIO(json.dumps(event)))
+    (dialog,) = hook.open_dialogs(SID)
+    expected = tmp_path / "abc" / "subagents" / "agent-a1b2.jsonl"
+    assert dialog["transcript_path"] == str(expected)
+    expected.parent.mkdir(parents=True)
+    use = {"type": "tool_use", "id": "t1", "name": "Bash", "input": bash("Deploy")}
+    done = {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}
+    expected.write_text(
+        json.dumps({"type": "assistant", "message": {"content": [use]}})
+        + "\n"
+        + json.dumps({"type": "user", "message": {"content": [done]}})
+        + "\n"
+    )
+    assert hook.reconcile_waiting(SID, time.time()) is True
+
+
+def test_a_main_dialog_keeps_the_main_transcript(posts: Posts, tmp_path: Path) -> None:
+    event = {
+        "hook_event_name": "PermissionRequest",
+        "session_id": SID,
+        "tool_name": "Bash",
+        "tool_input": bash("Deploy"),
+        "transcript_path": str(tmp_path / "abc.jsonl"),
+    }
+    hook.main([], stdin=io.StringIO(json.dumps(event)))
+    (dialog,) = hook.open_dialogs(SID)
+    assert dialog["transcript_path"] == str(tmp_path / "abc.jsonl")
+
+
+class WaitingFails(Posts):
+    """Peeks report one new message; every waiting post fails."""
+
+    def __call__(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, object] | None = None,
+        timeout: float = 2.0,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, object]]:
+        self.calls.append((path, body))
+        if path.endswith("/waiting"):
+            raise hook.HttpStatusError(f"POST {path}: HTTP 500", 500)
+        if "/peek" in path:
+            return 200, {"wakeable": 1, "newest": "m1"}
+        return 200, {}
+
+
+@pytest.fixture
+def failing(monkeypatch: pytest.MonkeyPatch, home: Path) -> WaitingFails:
+    fake = WaitingFails()
+    monkeypatch.setattr(hook, "api", fake)
+    write_config(home, "http://127.0.0.1:1", "k")
+    hook.write_session_file(SID, {"session": "7", "mailbox": "laptop/api"})
+    return fake
+
+
+def _run(event: dict[str, object]) -> tuple[int, str]:
+    out = io.StringIO()
+    import contextlib
+
+    with contextlib.redirect_stdout(out):
+        code = hook.main([], stdin=io.StringIO(json.dumps(event)))
+    return code, out.getvalue()
+
+
+def test_a_failing_waiting_post_keeps_the_nudge(failing: WaitingFails) -> None:
+    hook.open_dialog(SID, {"tool_name": "Bash", "tool_input": bash("Deploy")})
+    code, out = _run(
+        {
+            "hook_event_name": "PostToolUse",
+            "session_id": SID,
+            "tool_name": "Bash",
+            "tool_input": bash("Deploy"),
+        }
+    )
+    assert code == 0
+    context = json.loads(out)["hookSpecificOutput"]["additionalContext"]
+    assert "1 Kampung message" in context
+    paths = [c[0] for c in failing.calls]
+    assert any("/peek" in p for p in paths) and paths[-1].endswith("/waiting")
+    assert hook.open_dialogs(SID) == []
+
+
+def test_a_failing_waiting_post_keeps_the_stop_block(failing: WaitingFails) -> None:
+    hook.open_dialog(SID, {"tool_name": "Bash", "tool_input": bash("Deploy")})
+    code, out = _run({"hook_event_name": "Stop", "session_id": SID})
+    assert code == 0
+    assert json.loads(out)["decision"] == "block"
+    paths = [c[0] for c in failing.calls]
+    assert any("/peek" in p for p in paths) and paths[-1].endswith("/waiting")
+
+
+def test_no_dialogs_no_request(posts: Posts) -> None:
+    hook.waiting_dir(SID).mkdir(parents=True)
+    ask("Stop", "", None)
+    assert not [c for c in posts.calls if c[0].endswith("/waiting")]
+
+
+def test_session_end_removes_the_directory(posts: Posts) -> None:
+    ask("PermissionRequest", "Bash", bash("First"))
+    ask("SessionEnd", "", None)
+    assert not hook.waiting_dir(SID).exists()
+
+
+def test_sync_retries_once_when_the_newest_changes(
+    monkeypatch: pytest.MonkeyPatch, home: Path
+) -> None:
+    hook.write_session_file(SID, {"session": "7"})
+    calls: list[object] = []
+
+    def fake(
+        method: str,
+        path: str,
+        body: dict[str, object] | None = None,
+        timeout: float = 2.0,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, object]]:
+        assert body is not None
+        calls.append(body["what"])
+        if len(calls) == 1:
+            hook.open_dialog(
+                SID,
+                {"tool_name": "Bash", "tool_input": bash("Newer")},  # type: ignore
+            )
+        return 200, {}
+
+    monkeypatch.setattr(hook, "api", fake)
+    hook.open_dialog(
+        SID, {"tool_name": "Bash", "tool_input": bash("Older")}  # type: ignore
+    )
+    hook.sync_waiting(SID, hook._Clock(5))
+    assert calls == ["Older", "Newer"]
+
+
+def test_a_404_never_registers(home: Path) -> None:
+    seen: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            seen.append(f"POST {self.path}")
+            data = b'{"error": "unknown session"}'
+            self.send_response(404)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args: object) -> None:
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    write_config(home, f"http://127.0.0.1:{server.server_port}", "k")
+    hook.write_session_file(SID, {"session": "7", "mailbox": "laptop/api"})
+    r = run_hook(
+        home,
+        {
+            "hook_event_name": "PermissionRequest",
+            "session_id": SID,
+            "tool_name": "Bash",
+            "tool_input": bash("Deploy"),
+        },
+    )
+    server.shutdown()
+    assert r.returncode == 0 and r.stdout == ""
+    assert seen == ["POST /v1/sessions/7/waiting"]
+
+
+def ask_sub(tool_input: object, agent_id: str = "ag1") -> None:
+    event = {
+        "hook_event_name": "PermissionRequest",
+        "session_id": SID,
+        "tool_name": "Bash",
+        "tool_input": tool_input,
+        "agent_id": agent_id,
+    }
+    hook.main([], stdin=io.StringIO(json.dumps(event)))
+
+
+def test_dialog_files_record_the_agent_id(posts: Posts) -> None:
+    ask("PermissionRequest", "Bash", bash("Main"))
+    ask_sub(bash("Sub"))
+    by_text = {d["text"]: d.get("agent_id") for d in hook.open_dialogs(SID)}
+    assert by_text == {"Main": None, "Sub": "ag1"}
+
+
+def test_stop_leaves_a_subagent_dialog_and_posts_no_null(posts: Posts) -> None:
+    ask_sub(bash("Sub"))
+    posts.calls.clear()
+    ask("Stop", "", None)
+    assert [d["text"] for d in hook.open_dialogs(SID)] == ["Sub"]
+    assert ("/v1/sessions/7/waiting", {"what": None}) not in posts.calls
+    assert [c for c in posts.calls if c[0].endswith("/waiting")] == []
+
+
+def test_stop_removes_the_main_dialog_and_posts_the_subagent_text(
+    posts: Posts,
+) -> None:
+    ask_sub(bash("Sub"))
+    ask("PermissionRequest", "Bash", bash("Main"))
+    posts.calls.clear()
+    ask("Stop", "", None)
+    assert [d["text"] for d in hook.open_dialogs(SID)] == ["Sub"]
+    waiting = [c for c in posts.calls if c[0].endswith("/waiting")]
+    assert waiting == [("/v1/sessions/7/waiting", {"what": "Sub"})]
+
+
+def test_a_typed_prompt_keeps_a_subagent_dialog_and_reposts_it(posts: Posts) -> None:
+    ask_sub(bash("Sub"))
+    ask("PermissionRequest", "Bash", bash("Main"))
+    posts.calls.clear()
+    prompt("go on")
+    assert [d["text"] for d in hook.open_dialogs(SID)] == ["Sub"]
+    assert [c[0] for c in posts.calls] == [
+        "/v1/sessions/7/human-turn",
+        "/v1/sessions/7/waiting",
+    ]
+    assert posts.calls[-1][1] == {"what": "Sub"}
+
+
+def test_a_wake_prompt_keeps_a_subagent_dialog(posts: Posts) -> None:
+    ask_sub(bash("Sub"))
+    posts.calls.clear()
+    prompt(hook.WAKE_PREFIX + " mail")
+    assert [d["text"] for d in hook.open_dialogs(SID)] == ["Sub"]
+    assert ("/v1/sessions/7/waiting", {"what": None}) not in posts.calls
+
+
+def test_a_legacy_dialog_without_agent_id_counts_as_main(posts: Posts) -> None:
+    ask("PermissionRequest", "Bash", bash("Old"))
+    for f in hook.waiting_dir(SID).glob("*.json"):
+        data = json.loads(f.read_text())
+        data.pop("agent_id", None)
+        f.write_text(json.dumps(data))
+    posts.calls.clear()
+    ask("Stop", "", None)
+    assert hook.open_dialogs(SID) == []
+    assert ("/v1/sessions/7/waiting", {"what": None}) in posts.calls

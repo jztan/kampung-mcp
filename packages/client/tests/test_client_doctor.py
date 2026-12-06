@@ -41,7 +41,8 @@ def _install_hooks(
     items = setup.claude_hook_items(idle_wake, setup._windows())
     if command is not None:
         item = {"type": "command", "command": command, "timeout": 5}
-        items = {event: [item] for event in setup.EVENTS}
+        events = setup.EVENTS + setup.CLAUDE_ONLY_EVENTS
+        items = {event: [item] for event in events}
     setup._merge_hooks(setup._claude_settings_path(), {}, items)
     return setup._claude_settings_path()
 
@@ -262,6 +263,18 @@ def test_hook_that_crashes_fails(
     hooks = _by_name(doctor.run_checks(_claude_registered), "claude-code hooks")
     assert hooks.status == doctor.FAIL
     assert "exit 3" in hooks.detail
+
+
+def test_doctor_reports_missing_permission_request(
+    home: Path, server: LiveServer
+) -> None:
+    items = setup.claude_hook_items(True, setup._windows())
+    del items["PermissionRequest"]
+    setup._merge_hooks(setup._claude_settings_path(), {}, items)
+    hooks = _by_name(doctor.run_checks(_claude_registered), "claude-code hooks")
+    assert hooks.status == doctor.FAIL
+    assert hooks.detail == "missing for PermissionRequest"
+    assert "kampung-mcp setup" in hooks.fix
 
 
 def test_hooks_from_another_install_warn(
@@ -1070,7 +1083,7 @@ def test_the_hooks_check_runs_a_command_with_flags(
     assert ("shell" in start) is windows
     checks = doctor.run_checks(_claude_registered)
     assert _by_name(checks, "claude-code hooks") == doctor.Check(
-        doctor.OK, "claude-code hooks", "all 5 events run"
+        doctor.OK, "claude-code hooks", "all 6 events run"
     )
     assert _by_name(checks, "idle wake").status == doctor.OK
 

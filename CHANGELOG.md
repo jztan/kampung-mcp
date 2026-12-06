@@ -4,6 +4,10 @@ All notable changes for people who run a Kampung server or use it from their age
 
 ## [Unreleased]
 
+### Added
+
+- `list_peers` shows when a session asked its user to approve a step and has not finished it (`waiting`, `waiting_since`): it is waiting for its user, or running the step after approval. `send` says so (`"note": "waiting_for_approval"`) when every live session it can reach is in that state. The message is still sent and spends the same budget. Needs the new server (schema 15) and, for Claude Code to report it, the new client: after upgrading the client, rerun `kampung-mcp setup` so it installs the PermissionRequest hook (`kampung-mcp doctor` reports it missing until then).
+
 ## [1.0.0] - 2026-12-06
 
 ### Changed

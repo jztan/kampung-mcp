@@ -185,7 +185,7 @@ def _our_items(data: dict[str, Any], event: str) -> list[dict[str, Any]]:
 def _our_commands(data: dict[str, Any]) -> dict[str, str]:
     """Our hook command for each event that has one."""
     commands = {}
-    for event in setup.EVENTS:
+    for event in setup.EVENTS + setup.CLAUDE_ONLY_EVENTS:
         for item in _our_items(data, event):
             commands[event] = str(item["command"])
     return commands
@@ -234,7 +234,10 @@ def _try_hook(command: str) -> tuple[str, str]:
 
 def _hooks_check(agent: str, commands: dict[str, str], fix: str) -> Check:
     name = f"{agent} hooks"
-    missing = [event for event in setup.EVENTS if event not in commands]
+    expected = setup.EVENTS + (
+        setup.CLAUDE_ONLY_EVENTS if agent == "claude-code" else ()
+    )
+    missing = [event for event in expected if event not in commands]
     if missing:
         return Check(FAIL, name, f"missing for {', '.join(missing)}", fix)
     for command in sorted(set(commands.values())):
@@ -243,7 +246,7 @@ def _hooks_check(agent: str, commands: dict[str, str], fix: str) -> Check:
             if status == WARN:
                 fix = f"Expected from a checkout; if not, {fix[0].lower()}{fix[1:]}"
             return Check(status, name, detail, fix)
-    detail = f"all {len(setup.EVENTS)} events run"
+    detail = f"all {len(expected)} events run"
     if agent == "codex":
         detail += "; Codex also needs them approved once with /hooks"
     return Check(OK, name, detail)
