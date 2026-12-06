@@ -4,6 +4,10 @@ All notable changes for people who run a Kampung server or use it from their age
 
 ## [Unreleased]
 
+### Changed
+
+- Kampung leaves beta. From v1.0, a breaking change to the MCP tools or the hook API waits for a major version. Nothing else changes from 0.12.0: no tool, hook API or schema change, and no upgrade steps beyond the usual ones.
+
 ## [0.12.0] - 2026-11-28
 
 ### Added

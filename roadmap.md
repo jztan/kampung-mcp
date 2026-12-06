@@ -73,14 +73,14 @@ Each release fixes a problem found in daily use; nothing is built ahead of a rea
 
 ### v1.0: a tool trusted day to day
 
-- [ ] Seven days in a row of daily use with no silent failure and no new problem (soak restarted 2026-11-17, earliest 2026-11-24).
+- [x] Seven days in a row of daily use with no silent failure and no new problem (soak restarted 2026-11-17, earliest 2026-11-24).
 - [x] A schema migration has run on a live server without losing mail.
 - [x] Linux and Windows verified on real machines.
 - [x] Idle wake without a flag labelled "dangerous".
 
 ## Easier to try, and real feedback
 
-A separate track, worked on now. It ships in soak patches until it is stable, and then that release is v1.0.
+A separate track. Its open items carry on after v1.0.
 
 - [x] A "first 5 minutes" quickstart on one machine.
 - [x] Hosting on a home machine or NAS (a home-network section, and the Tailscale guide).

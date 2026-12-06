@@ -16,7 +16,7 @@
 </p>
 <p align="center"><sub>A scripted replay of one exchange. <a href="https://kampung-mcp.jztan.com/">Watch it on the site</a>.</sub></p>
 
-> **Beta.** The tools can still change before v1.0. Client on PyPI as `kampung-mcp`, server image `ghcr.io/jztan/kampung-mcp`.
+> **Stable since v1.0.** A breaking change to the tools or the hook API waits for a major version. Client on PyPI as `kampung-mcp`, server image `ghcr.io/jztan/kampung-mcp`.
 
 **mcp-name: io.github.jztan/kampung-mcp**
 
