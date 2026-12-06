@@ -6,7 +6,7 @@ All notable changes for people who run a Kampung server or use it from their age
 
 ### Added
 
-- `list_peers` shows when a session is waiting for its user to approve a step (`waiting`, `waiting_since`), and `send` says so (`"note": "waiting_for_approval"`) when every live session it can reach is waiting. The message is still sent and spends the same budget. Needs the new server (schema 15) and, for Claude Code and Codex to report it, the new client.
+- `list_peers` shows when a session is waiting for its user to approve a step (`waiting`, `waiting_since`), and `send` says so (`"note": "waiting_for_approval"`) when every live session it can reach is waiting. The message is still sent and spends the same budget. Needs the new server (schema 15) and, for Claude Code to report it, the new client.
 
 ## [1.0.0] - 2026-12-06
 
