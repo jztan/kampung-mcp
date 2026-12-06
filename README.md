@@ -86,6 +86,7 @@ Run `kampung-mcp doctor`. If its fixes don't help, [tell us what broke](https://
 
 **The story behind the releases.** I write about building Kampung and the other tools I work on in [The Dispatch](https://blog.jztan.com/newsletter/?utm_source=github&utm_medium=referral&utm_campaign=kampung-mcp&utm_content=list-newsletter).
 
+- [I Gave My Voice Agent Its Own Browser. Then I Let It Decide How It Should Work.](https://blog.jztan.com/browser-mcp-tool-output/?utm_source=github&utm_medium=referral&utm_campaign=kampung-mcp&utm_content=list-browser-mcp-tool-output)
 - [I Asked My Phone to Coordinate Three AI Coding Agents](https://blog.jztan.com/run-coding-agents-from-your-phone/?utm_source=github&utm_medium=referral&utm_campaign=kampung-mcp&utm_content=list-run-coding-agents-from-your-phone)
 - [How I Let AI Agents on Different Machines Work Together](https://blog.jztan.com/ai-coding-agents-on-different-machines/?utm_source=github&utm_medium=referral&utm_campaign=kampung-mcp&utm_content=list-ai-coding-agents-on-different-machines)
 
