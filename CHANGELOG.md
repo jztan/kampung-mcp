@@ -4,6 +4,8 @@ All notable changes for people who run a Kampung server or use it from their age
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-06
+
 ### Changed
 
 - Kampung leaves beta. From v1.0, a breaking change to the MCP tools or the hook API waits for a major version. Nothing else changes from 0.12.0: no tool, hook API or schema change, and no upgrade steps beyond the usual ones.
@@ -430,6 +432,7 @@ All notable changes for people who run a Kampung server or use it from their age
 
 - A page at [kampung-mcp.jztan.com](https://kampung-mcp.jztan.com) that replays Claude Code on a laptop and Codex on a NAS working together on a cited blog section, with stills of two more exchanges (tests that only fail on Windows, a tracker behind the office network), the quick start and the security model.
 
+[1.0.0]: https://github.com/jztan/kampung-mcp/releases/tag/v1.0.0
 [0.12.0]: https://github.com/jztan/kampung-mcp/releases/tag/v0.12.0
 [0.11.0]: https://github.com/jztan/kampung-mcp/releases/tag/v0.11.0
 [0.10.0]: https://github.com/jztan/kampung-mcp/releases/tag/v0.10.0
