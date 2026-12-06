@@ -1158,9 +1158,28 @@ def step_from_tool(event: Event) -> str | None:
             step = "running " + ", ".join(programs)
     if step is None:
         return None
-    step = " ".join(step.split())  # one line, no control characters
-    step = "".join(c for c in step if c.isprintable())
-    return step[:MAX_NOW_CHARS].strip() or None
+    return _one_line(step)
+
+
+def _one_line(text: str) -> str | None:
+    """One line of printable characters, at most MAX_NOW_CHARS; None if empty."""
+    text = " ".join(text.split())  # one line, no control characters
+    text = "".join(c for c in text if c.isprintable())
+    return text[:MAX_NOW_CHARS].strip() or None
+
+
+def tool_label(tool: str) -> str | None:
+    """A tool's name for a permission dialog nothing else describes: "using
+    kampung inbox" for an MCP tool, "using WebFetch" for another. Never its
+    arguments. None when there is no usable name."""
+    if tool.startswith("mcp__"):
+        server, _, name = tool[len("mcp__") :].partition("__")
+        if not server:
+            return None
+        tool = f"{server} {name}" if name else server
+    if not tool.strip():
+        return None
+    return _one_line(f"using {tool}")
 
 
 _WRAPPERS = frozenset({"sudo", "env", "time", "nohup", "exec", "command", "xargs"})
@@ -1366,7 +1385,7 @@ def open_dialog(sid: str, event: Event) -> None:
     folder = waiting_dir(sid)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     data = {
-        "text": step_from_tool(event) or WAITING_FALLBACK,
+        "text": step_from_tool(event) or tool_label(tool) or WAITING_FALLBACK,
         "tool_name": tool,
         "key": key,
         "agent_id": _agent_id(event),

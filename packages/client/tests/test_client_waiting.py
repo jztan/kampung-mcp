@@ -71,9 +71,52 @@ def test_permission_request_never_sends_the_command(posts: Posts, home: Path) ->
         assert "sk-live-abc" not in f.read_text()
 
 
-def test_unknown_tool_input_posts_a_tool_call(posts: Posts) -> None:
+def test_an_mcp_tool_posts_its_name(posts: Posts) -> None:
     ask("PermissionRequest", "mcp__other__thing", {"x": 1})
+    assert posts.calls == [("/v1/sessions/7/waiting", {"what": "using other thing"})]
+
+
+def test_a_builtin_tool_without_input_posts_its_name(posts: Posts) -> None:
+    ask("PermissionRequest", "WebFetch", {"url": "https://example.com/secret"})
+    assert posts.calls == [("/v1/sessions/7/waiting", {"what": "using WebFetch"})]
+    assert "secret" not in json.dumps(posts.calls)
+
+
+def test_a_dialog_with_no_tool_name_posts_a_tool_call(posts: Posts) -> None:
+    ask("PermissionRequest", "", {})
     assert posts.calls == [("/v1/sessions/7/waiting", {"what": "a tool call"})]
+
+
+@pytest.mark.parametrize(
+    ("tool", "expected"),
+    [
+        ("mcp__kampung__inbox", "using kampung inbox"),
+        (
+            "mcp__claude_ai_Atlassian_MCP__getJiraIssue",
+            "using claude_ai_Atlassian_MCP getJiraIssue",
+        ),
+        ("mcp__a__b__c", "using a b__c"),
+        ("mcp__foo", "using foo"),
+        ("mcp__foo__", "using foo"),
+        ("mcp__", None),
+        ("mcp____x", None),
+        ("WebFetch", "using WebFetch"),
+        ("", None),
+        ("Web\x00Fetch\nX", "using WebFetch X"),
+    ],
+)
+def test_tool_label(tool: str, expected: str | None) -> None:
+    assert hook.tool_label(tool) == expected
+
+
+def test_tool_label_is_capped() -> None:
+    label = hook.tool_label("T" * 200)
+    assert label is not None and len(label) == hook.MAX_NOW_CHARS
+
+
+def test_now_step_still_skips_mcp_tools() -> None:
+    event = {"tool_name": "mcp__kampung__inbox", "tool_input": {}}
+    assert hook.step_from_tool(event) is None
 
 
 def test_codex_permission_request_is_a_noop(posts: Posts) -> None:
