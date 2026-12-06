@@ -1639,9 +1639,14 @@ def on_post_tool_use(event: Event, clock: _Clock) -> dict[str, object] | None:
     _record_step(event)
     closed: list[bool] = []
     _waiting_step("PostToolUse", lambda: closed.append(_close_finished(event)))
+    result: dict[str, object] | None = None
     try:
-        return _nudge(event, clock)
+        result = _nudge(event, clock)
+        return result
     finally:
+        if result is not None:
+            # Printed by main() if the waiting post below runs past the deadline.
+            event["_kampung_output"] = result
         # After the nudge, so a slow waiting post never eats the peek's time.
         if any(closed):
             sid = str(event["session_id"])
@@ -1716,6 +1721,9 @@ def on_stop(event: Event, clock: _Clock) -> dict[str, object] | None:
         # A block keeps the turn going; anything else ends it.
         if result is None and _agent(event) == "codex":
             end_turn(str(event["session_id"]))
+        if result is not None:
+            # Printed by main() if the waiting post below runs past the deadline.
+            event["_kampung_output"] = result
         # After the peek and the block, so a slow waiting post never eats
         # their time.
         _waiting_step("Stop", lambda: _clear_waiting(event, clock))
@@ -1874,7 +1882,12 @@ def main(argv: list[str] | None = None, stdin: TextIO | None = None) -> int:
         worker.start()
         worker.join(deadline)
         if worker.is_alive():
-            if agent == "codex" and name == "Stop" and "session_id" in event:
+            if (
+                agent == "codex"
+                and name == "Stop"
+                and "session_id" in event
+                and event.get("_kampung_output") is None
+            ):
                 end_turn(str(event["session_id"]))  # no block printed: turn over
             raise HookError("hook deadline passed")
         if errors:

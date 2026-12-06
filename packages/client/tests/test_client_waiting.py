@@ -3,6 +3,7 @@ import json
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -213,12 +214,12 @@ def failing(monkeypatch: pytest.MonkeyPatch, home: Path) -> WaitingFails:
     return fake
 
 
-def _run(event: dict[str, object]) -> tuple[int, str]:
+def _run(event: dict[str, object], argv: list[str] | None = None) -> tuple[int, str]:
     out = io.StringIO()
     import contextlib
 
     with contextlib.redirect_stdout(out):
-        code = hook.main([], stdin=io.StringIO(json.dumps(event)))
+        code = hook.main(argv or [], stdin=io.StringIO(json.dumps(event)))
     return code, out.getvalue()
 
 
@@ -247,6 +248,109 @@ def test_a_failing_waiting_post_keeps_the_stop_block(failing: WaitingFails) -> N
     assert json.loads(out)["decision"] == "block"
     paths = [c[0] for c in failing.calls]
     assert any("/peek" in p for p in paths) and paths[-1].endswith("/waiting")
+
+
+class WaitingHangs(Posts):
+    """Peeks answer `peek`; every waiting post blocks until `release` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.peek: dict[str, object] = {"wakeable": 1, "newest": "m1"}
+        self.release = threading.Event()
+
+    def __call__(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, object] | None = None,
+        timeout: float = 2.0,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, object]]:
+        self.calls.append((path, body))
+        if path.endswith("/waiting"):
+            self.release.wait(10)
+            return 200, {}
+        if "/peek" in path:
+            return 200, self.peek
+        return 200, {}
+
+
+@pytest.fixture
+def hanging(monkeypatch: pytest.MonkeyPatch, home: Path) -> Iterator[WaitingHangs]:
+    fake = WaitingHangs()
+    monkeypatch.setattr(hook, "api", fake)
+    monkeypatch.setattr(hook, "HOOK_DEADLINE", 0.3)
+    write_config(home, "http://127.0.0.1:1", "k")
+    hook.write_session_file(SID, {"session": "7", "mailbox": "laptop/api"})
+    hook.open_dialog(SID, {"tool_name": "Bash", "tool_input": bash("Deploy")})
+    yield fake
+    fake.release.set()
+
+
+def _lines(out: str) -> list[dict[str, object]]:
+    return [json.loads(line) for line in out.strip().splitlines()]
+
+
+def test_a_hanging_waiting_post_keeps_the_stop_block(hanging: WaitingHangs) -> None:
+    code, out = _run({"hook_event_name": "Stop", "session_id": SID})
+    assert code == 0
+    lines = _lines(out)
+    assert len(lines) == 1 and lines[0]["decision"] == "block"
+    assert any(c[0].endswith("/waiting") for c in hanging.calls)
+
+
+def test_a_hanging_waiting_post_keeps_the_nudge(hanging: WaitingHangs) -> None:
+    event = {
+        "hook_event_name": "PostToolUse",
+        "session_id": SID,
+        "tool_name": "Bash",
+        "tool_input": bash("Deploy"),
+    }
+    code, out = _run(event)
+    assert code == 0
+    lines = _lines(out)
+    assert len(lines) == 1
+    context = lines[0]["hookSpecificOutput"]
+    assert isinstance(context, dict)
+    assert "1 Kampung message" in str(context["additionalContext"])
+    assert any(c[0].endswith("/waiting") for c in hanging.calls)
+
+
+def test_a_hanging_waiting_post_never_blocks_twice(hanging: WaitingHangs) -> None:
+    event = {"hook_event_name": "Stop", "session_id": SID, "stop_hook_active": True}
+    assert _run(event) == (0, "")
+
+
+def test_a_hanging_waiting_post_with_no_mail_prints_nothing(
+    hanging: WaitingHangs,
+) -> None:
+    hanging.peek = {"wakeable": 0}
+    assert _run({"hook_event_name": "Stop", "session_id": SID}) == (0, "")
+
+
+@pytest.fixture
+def turns_ended(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    ended: list[str] = []
+    monkeypatch.setattr(hook, "end_turn", ended.append)
+    return ended
+
+
+def test_a_codex_stop_past_the_deadline_keeps_a_blocked_turn(
+    hanging: WaitingHangs, turns_ended: list[str]
+) -> None:
+    code, out = _run(
+        {"hook_event_name": "Stop", "session_id": SID}, ["--agent", "codex"]
+    )
+    assert code == 0 and _lines(out)[0]["decision"] == "block"
+    assert turns_ended == []
+
+
+def test_a_codex_stop_past_the_deadline_without_a_block_ends_the_turn(
+    hanging: WaitingHangs, turns_ended: list[str]
+) -> None:
+    event = {"hook_event_name": "Stop", "session_id": SID, "stop_hook_active": True}
+    assert _run(event, ["--agent", "codex"]) == (0, "")
+    assert turns_ended and set(turns_ended) == {SID}
 
 
 def test_no_dialogs_no_request(posts: Posts) -> None:
