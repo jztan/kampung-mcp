@@ -227,7 +227,7 @@ async def test_a_failing_reconcile_does_not_stop_the_wake_check(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert len(gets) >= 3
-    assert max(s for s in sleeps if s < 1) <= 0.01  # no backoff
+    assert set(sleeps) <= {0.01, 0.15}  # no backoff
 
 
 async def test_a_blocked_reconcile_does_not_delay_wakes_or_repeat(
