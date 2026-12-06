@@ -1158,9 +1158,28 @@ def step_from_tool(event: Event) -> str | None:
             step = "running " + ", ".join(programs)
     if step is None:
         return None
-    step = " ".join(step.split())  # one line, no control characters
-    step = "".join(c for c in step if c.isprintable())
-    return step[:MAX_NOW_CHARS].strip() or None
+    return _one_line(step)
+
+
+def _one_line(text: str) -> str | None:
+    """One line of printable characters, at most MAX_NOW_CHARS; None if empty."""
+    text = " ".join(text.split())  # one line, no control characters
+    text = "".join(c for c in text if c.isprintable())
+    return text[:MAX_NOW_CHARS].strip() or None
+
+
+def tool_label(tool: str) -> str | None:
+    """A tool's name for a permission dialog nothing else describes: "using
+    kampung inbox" for an MCP tool, "using WebFetch" for another. Never its
+    arguments. None when there is no usable name."""
+    if tool.startswith("mcp__"):
+        server, _, name = tool[len("mcp__") :].partition("__")
+        if not server:
+            return None
+        tool = f"{server} {name}" if name else server
+    if not tool.strip():
+        return None
+    return _one_line(f"using {tool}")
 
 
 _WRAPPERS = frozenset({"sudo", "env", "time", "nohup", "exec", "command", "xargs"})
@@ -1366,7 +1385,7 @@ def open_dialog(sid: str, event: Event) -> None:
     folder = waiting_dir(sid)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     data = {
-        "text": step_from_tool(event) or WAITING_FALLBACK,
+        "text": step_from_tool(event) or tool_label(tool) or WAITING_FALLBACK,
         "tool_name": tool,
         "key": key,
         "agent_id": _agent_id(event),
@@ -1639,9 +1658,14 @@ def on_post_tool_use(event: Event, clock: _Clock) -> dict[str, object] | None:
     _record_step(event)
     closed: list[bool] = []
     _waiting_step("PostToolUse", lambda: closed.append(_close_finished(event)))
+    result: dict[str, object] | None = None
     try:
-        return _nudge(event, clock)
+        result = _nudge(event, clock)
+        return result
     finally:
+        if result is not None:
+            # Printed by main() if the waiting post below runs past the deadline.
+            event["_kampung_output"] = result
         # After the nudge, so a slow waiting post never eats the peek's time.
         if any(closed):
             sid = str(event["session_id"])
@@ -1716,6 +1740,9 @@ def on_stop(event: Event, clock: _Clock) -> dict[str, object] | None:
         # A block keeps the turn going; anything else ends it.
         if result is None and _agent(event) == "codex":
             end_turn(str(event["session_id"]))
+        if result is not None:
+            # Printed by main() if the waiting post below runs past the deadline.
+            event["_kampung_output"] = result
         # After the peek and the block, so a slow waiting post never eats
         # their time.
         _waiting_step("Stop", lambda: _clear_waiting(event, clock))
@@ -1874,7 +1901,12 @@ def main(argv: list[str] | None = None, stdin: TextIO | None = None) -> int:
         worker.start()
         worker.join(deadline)
         if worker.is_alive():
-            if agent == "codex" and name == "Stop" and "session_id" in event:
+            if (
+                agent == "codex"
+                and name == "Stop"
+                and "session_id" in event
+                and event.get("_kampung_output") is None
+            ):
                 end_turn(str(event["session_id"]))  # no block printed: turn over
             raise HookError("hook deadline passed")
         if errors:
