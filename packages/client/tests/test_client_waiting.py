@@ -2,8 +2,8 @@ import io
 import json
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -103,6 +103,8 @@ def test_a_dialog_with_no_tool_name_posts_a_tool_call(posts: Posts) -> None:
         ("WebFetch", "using WebFetch"),
         ("", None),
         ("Web\x00Fetch\nX", "using WebFetch X"),
+        ("\x00", None),
+        ("\x00\x01 \x7f", None),
     ],
 )
 def test_tool_label(tool: str, expected: str | None) -> None:
@@ -394,6 +396,34 @@ def test_a_codex_stop_past_the_deadline_without_a_block_ends_the_turn(
     event = {"hook_event_name": "Stop", "session_id": SID, "stop_hook_active": True}
     assert _run(event, ["--agent", "codex"]) == (0, "")
     assert turns_ended and set(turns_ended) == {SID}
+
+
+def test_a_result_saved_after_the_deadline_is_not_printed(
+    hanging: WaitingHangs,
+    turns_ended: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The deadline path decides once: a Codex turn it ends gets no block, even
+    if the still-running handler saves one a moment later."""
+    seen: list[dict[str, object]] = []
+    release = threading.Event()
+
+    def stuck(event: dict[str, object], clock: object) -> None:
+        seen.append(event)
+        release.wait(10)
+
+    def end_turn(sid: str) -> None:
+        turns_ended.append(sid)
+        seen[0]["_kampung_output"] = {"decision": "block", "reason": "late"}
+
+    monkeypatch.setitem(hook.HANDLERS, "Stop", stuck)
+    monkeypatch.setattr(hook, "end_turn", end_turn)
+    try:
+        event = {"hook_event_name": "Stop", "session_id": SID}
+        assert _run(event, ["--agent", "codex"]) == (0, "")
+        assert turns_ended == [SID]
+    finally:
+        release.set()
 
 
 def test_no_dialogs_no_request(posts: Posts) -> None:
