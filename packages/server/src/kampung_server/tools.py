@@ -234,7 +234,8 @@ def register_tools(mcp: FastMCP, deps: ServerDeps) -> None:
         minutes, so its machine is probably asleep or offline: mail waits for
         it, but it will not answer soon. reachable null means Kampung cannot
         tell. branch is the git branch of the session's folder, when it is in
-        git, to tell sessions in one mailbox apart."""
+        git, to tell sessions in one mailbox apart. waiting is what a session
+        waits for its user to approve, with waiting_since; null when it works."""
 
         def work(
             conn: sqlite3.Connection, me: Machine, s: Session | None, now: datetime

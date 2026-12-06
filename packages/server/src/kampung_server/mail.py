@@ -606,6 +606,18 @@ def _decide(
     d = _decide_wake(
         conn, sender, target_box, target_session, peer, now, fyi, g, instruct
     )
+    if d.wake and d.note not in ("unreachable", "fyi"):
+        waiting = _all_waiting(conn, sender.id, target_box, target_session, now)
+        if waiting is not None:
+            name = f"{peer}#{waiting['suffix']}" if target_session is not None else peer
+            return replace(
+                d,
+                note="waiting_for_approval",
+                hint=f"{name} is waiting for its user to approve a step "
+                f"({waiting['waiting']}, for {age(waiting['waiting_since'], now)}). "
+                "Your message waits and is read when the user answers. "
+                "If this is urgent, tell your user.",
+            )
     if not d.wake or not _background_only(
         conn, sender.id, target_box, target_session, now
     ):
@@ -619,6 +631,32 @@ def _decide(
     return replace(
         d, note=d.note or "background", hint=f"{late} {d.hint}" if d.hint else late
     )
+
+
+def _all_waiting(
+    conn: sqlite3.Connection,
+    sender_id: int,
+    target_box: int,
+    target_session: int | None,
+    now: datetime,
+) -> sqlite3.Row | None:
+    """The waiting target with the oldest wait, when every live session the
+    send can reach (never the sender's own) waits for its user's approval."""
+    where = "id = ?" if target_session is not None else "mailbox_id = ?"
+    rows = conn.execute(
+        f"SELECT suffix, waiting, waiting_since FROM sessions WHERE {where} "
+        f"AND ended_at IS NULL "
+        f"AND last_seen >= ? AND agent != '{CONNECTOR_AGENT}' AND id != ?",
+        (
+            target_session if target_session is not None else target_box,
+            ts(now - LIVE_WINDOW),
+            sender_id,
+        ),
+    ).fetchall()
+    if not rows or not all(r["waiting"] is not None for r in rows):
+        return None
+    first: sqlite3.Row = min(rows, key=lambda r: r["waiting_since"] or "")
+    return first
 
 
 def _background_only(
