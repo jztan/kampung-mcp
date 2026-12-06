@@ -92,9 +92,81 @@ def test_reconcile_closes_a_rejected_dialog(tmp_path: Path, posts: list[Any]) ->
 def test_reconcile_keeps_an_open_dialog(tmp_path: Path, posts: list[Any]) -> None:
     path = transcript(tmp_path, entry("hi"), tool_use())
     open_one(path)
+    hook.sync_waiting(SID, hook._Clock(5))
+    posts.clear()
     assert hook.reconcile_waiting(SID, OPENED + 500) is False
     assert len(hook.open_dialogs(SID)) == 1
-    assert posts == []
+    assert posts == []  # .posted matches the open dialog
+
+
+class Flaky:
+    """api that fails while `fail` is set: raising (5xx, network) or 429."""
+
+    def __init__(self, fail: str | None) -> None:
+        self.fail = fail
+        self.calls: list[Any] = []
+
+    def __call__(self, *a: Any, **k: Any) -> tuple[int, dict[str, object]]:
+        self.calls.append(a[2])
+        if self.fail == "raise":
+            raise hook.HttpStatusError("POST: HTTP 500", 500)
+        if self.fail == "429":
+            return 429, {"error": "rate_limited"}
+        return 200, {}
+
+
+def _posted() -> object:
+    path = hook.waiting_dir(SID) / ".posted"
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+@pytest.mark.parametrize("failure", ["raise", "429"])
+def test_a_failed_clear_is_repaired_by_the_next_reconcile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, home: Path, failure: str
+) -> None:
+    hook.write_session_file(SID, {"session": "2", "written_at": time.time()})
+    api = Flaky(None)
+    monkeypatch.setattr(hook, "api", api)
+    path = transcript(tmp_path, tool_use())
+    open_one(path)
+    hook.sync_waiting(SID, hook._Clock(5))
+    assert _posted() == {"what": "Create directory ok1"}
+    path.write_text(path.read_text() + result("done") + "\n")
+    api.fail = failure
+    try:
+        hook.reconcile_waiting(SID, OPENED + 5)
+    except hook.HookError:
+        pass
+    assert hook.open_dialogs(SID) == []
+    assert _posted() == {"what": "Create directory ok1"}
+    api.fail, api.calls = None, []
+    assert hook.reconcile_waiting(SID, OPENED + 15) is False
+    assert api.calls == [{"what": None}]
+    assert _posted() is None
+    api.calls = []
+    hook.reconcile_waiting(SID, OPENED + 25)
+    assert api.calls == []
+
+
+@pytest.mark.parametrize("failure", ["raise", "429"])
+def test_a_failed_set_is_repaired_by_the_next_reconcile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, home: Path, failure: str
+) -> None:
+    hook.write_session_file(SID, {"session": "2", "written_at": time.time()})
+    api = Flaky(failure)
+    monkeypatch.setattr(hook, "api", api)
+    path = transcript(tmp_path, tool_use())
+    open_one(path)
+    try:
+        hook.sync_waiting(SID, hook._Clock(5))
+    except hook.HookError:
+        pass
+    assert _posted() is None
+    api.fail, api.calls = None, []
+    assert hook.reconcile_waiting(SID, OPENED + 5) is False
+    assert api.calls == [{"what": "Create directory ok1"}]
+    assert _posted() == {"what": "Create directory ok1"}
+    assert len(hook.open_dialogs(SID)) == 1  # .posted is not a dialog
 
 
 def test_reconcile_ignores_a_result_for_another_call(

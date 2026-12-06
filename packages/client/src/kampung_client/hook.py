@@ -1299,19 +1299,19 @@ def _clear_waiting(event: Event, clock: _Clock) -> None:
         sync_waiting(sid, clock)
 
 
-def _close_finished(event: Event, clock: _Clock) -> None:
+def _close_finished(event: Event) -> bool:
+    """Remove the dialog of the tool call that finished. Local only: the
+    caller tells the server afterwards. True if a file went."""
     sid = str(event["session_id"])
     if not waiting_dir(sid).is_dir():
-        return
+        return False
     key = dialog_key(str(event.get("tool_name", "")), event.get("tool_input"))
-    if close_dialogs(sid, key):
-        sync_waiting(sid, clock)
+    return close_dialogs(sid, key)
 
 
 def on_user_prompt(event: Event, clock: _Clock) -> dict[str, object] | None:
     if _agent(event) == "codex":
         mark_turn(str(event["session_id"]))
-    _waiting_step("UserPromptSubmit", lambda: _clear_waiting(event, clock))
     # A turn started by a Channels push also fires UserPromptSubmit, with the
     # notification as the prompt. That is not the user typing, so it must not
     # reset the loop guard.
@@ -1319,6 +1319,7 @@ def on_user_prompt(event: Event, clock: _Clock) -> dict[str, object] | None:
     # Claude Code starts by itself (a file wake, a background task notice).
     prompt = str(event.get("prompt", "")).lstrip()
     if prompt.startswith((CHANNEL_PREFIX, WAKE_PREFIX, TASK_PREFIX)):
+        _waiting_step("UserPromptSubmit", lambda: _clear_waiting(event, clock))
         return None
     # Registers when the session file is missing (SessionStart failed earlier):
     # a deliberate departure from fail-open, so the window recovers.
@@ -1328,6 +1329,10 @@ def on_user_prompt(event: Event, clock: _Clock) -> dict[str, object] | None:
     )
     if "branch" in answer:  # a server before 0.6 does not keep it
         _mark_branch_sent(str(event["session_id"]), branch)
+    # The server's human-turn cleared the waiting state, so only the local
+    # files go. Left in place when human-turn failed: Stop or the adapter's
+    # reconcile clears them and tells the server.
+    shutil.rmtree(waiting_dir(str(event["session_id"])), ignore_errors=True)
     return None
 
 
@@ -1338,6 +1343,7 @@ def on_user_prompt(event: Event, clock: _Clock) -> dict[str, object] | None:
 # description (never a command's arguments), so it carries no secret.
 
 WAITING_FALLBACK = "a tool call"
+POSTED = ".posted"  # what the server was last told, in the same folder
 
 
 def waiting_dir(agent_session_id: str) -> Path:
@@ -1358,12 +1364,23 @@ def open_dialog(sid: str, event: Event) -> None:
         "text": step_from_tool(event) or WAITING_FALLBACK,
         "tool_name": tool,
         "key": key,
-        "transcript_path": event.get("transcript_path"),
+        "transcript_path": _dialog_transcript(event),
         "opened_at": time.time(),
     }
     temp = folder / f"{key}.{secrets.token_hex(4)}.tmp"
     temp.write_text(json.dumps(data))
     os.replace(temp, folder / f"{key}.json")
+
+
+def _dialog_transcript(event: Event) -> object:
+    """The transcript that shows the dialog's tool call: a subagent's lives
+    in <main transcript without .jsonl>/subagents/agent-<agent_id>.jsonl."""
+    path = event.get("transcript_path")
+    agent_id = event.get("agent_id")
+    if isinstance(path, str) and path and isinstance(agent_id, str) and agent_id:
+        base = path.removesuffix(".jsonl")
+        return str(Path(base) / "subagents" / f"agent-{agent_id}.jsonl")
+    return path
 
 
 def close_dialogs(sid: str, key: str | None = None) -> bool:
@@ -1415,17 +1432,50 @@ def _newest_text(sid: str) -> str | None:
     return str(dialogs[-1]["text"]) if dialogs else None
 
 
+_UNKNOWN = object()  # a .posted file that cannot be read
+
+
+def _posted(sid: str) -> object:
+    """What the server was last told (a text or None), _UNKNOWN when the
+    record cannot be read. No record means nothing is set there."""
+    try:
+        data = json.loads((waiting_dir(sid) / POSTED).read_text())
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return _UNKNOWN
+    what = data.get("what", _UNKNOWN) if isinstance(data, dict) else _UNKNOWN
+    return what if what is None or isinstance(what, str) else _UNKNOWN
+
+
+def _record_posted(sid: str, text: str | None) -> None:
+    folder = waiting_dir(sid)
+    path = folder / POSTED
+    if text is None:
+        path.unlink(missing_ok=True)
+        return
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temp = folder / f"{POSTED}.{secrets.token_hex(4)}.tmp"
+    temp.write_text(json.dumps({"what": text}))
+    os.replace(temp, path)
+
+
 def sync_waiting(sid: str, clock: _Clock) -> None:
     """Tell the server what the session waits for: the newest open dialog's
-    text, or null. Posts again once if a dialog opened meanwhile. Never
-    registers: a 404 is left alone."""
+    text, or null, and record it in .posted after a 200. Posts again once if
+    a dialog opened meanwhile. Never registers: a refused post (404, 429) is
+    logged and left for the adapter's reconcile."""
     data = read_session_file(sid)
     if data is None:
         return
     path = f"/v1/sessions/{data['session']}/waiting"
     text = _newest_text(sid)
     for _ in range(2):
-        api("POST", path, {"what": text}, clock.timeout())
+        status, _ = api("POST", path, {"what": text}, clock.timeout())
+        if status != 200:
+            _log("waiting", HookError(f"POST {path}: HTTP {status}"))
+            return
+        _record_posted(sid, text)
         latest = _newest_text(sid)
         if latest == text:
             return
@@ -1472,7 +1522,8 @@ def dialog_closed(transcript: Path, tool_name: str, key: str) -> bool | None:
 def reconcile_waiting(sid: str, now: float) -> bool:
     """Remove the dialog files whose tool call got a result (a denial fires no
     hook) or that the transcript never showed within two minutes, then tell
-    the server. True when a file went."""
+    the server when a file went or the server was not told the newest text
+    (a post that failed earlier). True when a file went."""
     removed = False
     for dialog in open_dialogs(sid):
         key, tool = dialog.get("key"), dialog.get("tool_name")
@@ -1486,7 +1537,7 @@ def reconcile_waiting(sid: str, now: float) -> bool:
         age = now - opened if isinstance(opened, (int, float)) else 0.0
         if state is True or (state is None and age > DIALOG_NOT_FOUND_AFTER):
             removed = close_dialogs(sid, key) or removed
-    if removed:
+    if removed or _posted(sid) != _newest_text(sid):
         sync_waiting(sid, _Clock(HTTP_TIMEOUT))
     return removed
 
@@ -1562,9 +1613,20 @@ def on_post_tool_use(event: Event, clock: _Clock) -> dict[str, object] | None:
     per new message and at most one server check every NUDGE_INTERVAL."""
     if _agent(event) == "codex":
         mark_turn(str(event["session_id"]))  # keeps a long turn from going stale
-    path = _nudge_path(event)
     _record_step(event)
-    _waiting_step("PostToolUse", lambda: _close_finished(event, clock))
+    closed: list[bool] = []
+    _waiting_step("PostToolUse", lambda: closed.append(_close_finished(event)))
+    try:
+        return _nudge(event, clock)
+    finally:
+        # After the nudge, so a slow waiting post never eats the peek's time.
+        if any(closed):
+            sid = str(event["session_id"])
+            _waiting_step("PostToolUse", lambda: sync_waiting(sid, clock))
+
+
+def _nudge(event: Event, clock: _Clock) -> dict[str, object] | None:
+    path = _nudge_path(event)
     if str(event.get("tool_name", "")).startswith("mcp__kampung__"):
         # The agent is already talking to Kampung; whatever it read is handled.
         _save_nudge_state(path, {"checked": time.time(), "notified": None})
@@ -1595,7 +1657,6 @@ def on_post_tool_use(event: Event, clock: _Clock) -> dict[str, object] | None:
 
 def on_stop(event: Event, clock: _Clock) -> dict[str, object] | None:
     result: dict[str, object] | None = None
-    _waiting_step("Stop", lambda: _clear_waiting(event, clock))
     try:
         # The peek runs even when stop_hook_active is set (a turn started by
         # idle wake, or one a block kept going), so that turn's last step and
@@ -1632,6 +1693,9 @@ def on_stop(event: Event, clock: _Clock) -> dict[str, object] | None:
         # A block keeps the turn going; anything else ends it.
         if result is None and _agent(event) == "codex":
             end_turn(str(event["session_id"]))
+        # After the peek and the block, so a slow waiting post never eats
+        # their time.
+        _waiting_step("Stop", lambda: _clear_waiting(event, clock))
     return result
 
 
