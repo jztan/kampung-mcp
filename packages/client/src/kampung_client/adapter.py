@@ -871,10 +871,23 @@ class _WakePoller(Middleware):
         watching: object = None
         failing = False
         delay = CHANNEL_POLL
+        reconciled: float | None = None
         while True:
             waited = False
             try:
                 found = await asyncio.to_thread(self.resolver.target)
+                sid = found.get("agent_session_id") if found else None
+                if (
+                    found is not None
+                    and found.get("agent") == "claude-code"
+                    and isinstance(sid, str)
+                    and (
+                        reconciled is None
+                        or time.monotonic() - reconciled >= hook.RECONCILE_INTERVAL
+                    )
+                ):
+                    reconciled = time.monotonic()
+                    await asyncio.to_thread(hook.reconcile_waiting, sid, time.time())
                 by_file = found is not None and hook.idle_wake_on(
                     str(found.get("agent")), found.get("agent_session_id")
                 )

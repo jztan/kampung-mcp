@@ -1,0 +1,186 @@
+"""The reconciler: a denied permission dialog leaves only the transcript."""
+
+import asyncio
+import json
+import time
+import types
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from kampung_client import adapter, hook
+from kampung_client.adapter import SessionResolver
+
+SID = "cc-1"
+TOOL_INPUT = {"command": "mkdir ok1", "description": "Create directory ok1"}
+OPENED = 1_000_000.0
+
+
+def entry(content: object, kind: str = "user") -> str:
+    return json.dumps({"type": kind, "message": {"content": content}})
+
+
+def tool_use(tool_id: str = "toolu_X", tool_input: object = TOOL_INPUT) -> str:
+    block = {"type": "tool_use", "id": tool_id, "name": "Bash", "input": tool_input}
+    return entry([block], "assistant")
+
+
+def result(text: str, tool_id: str = "toolu_X", error: bool = False) -> str:
+    block = {
+        "tool_use_id": tool_id,
+        "type": "tool_result",
+        "content": text,
+        "is_error": error,
+    }
+    return entry([block])
+
+
+def transcript(tmp_path: Path, *lines: str) -> Path:
+    path = tmp_path / "t.jsonl"
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+@pytest.fixture
+def posts(monkeypatch: pytest.MonkeyPatch, home: Path) -> list[Any]:
+    calls: list[Any] = []
+    monkeypatch.setattr(hook, "api", lambda *a, **k: calls.append(a) or (200, {}))
+    hook.write_session_file(SID, {"session": "2", "written_at": time.time()})
+    return calls
+
+
+def open_one(path: Path | str, opened_at: float = OPENED) -> str:
+    hook.open_dialog(
+        SID,
+        {
+            "tool_name": "Bash",
+            "tool_input": TOOL_INPUT,
+            "transcript_path": str(path),
+        },
+    )
+    key = hook.dialog_key("Bash", TOOL_INPUT)
+    file = hook.waiting_dir(SID) / f"{key}.json"
+    data = json.loads(file.read_text())
+    data["opened_at"] = opened_at
+    file.write_text(json.dumps(data))
+    return key
+
+
+def test_reconcile_closes_an_approved_dialog(tmp_path: Path, posts: list[Any]) -> None:
+    path = transcript(
+        tmp_path, entry("hi"), tool_use(), result("(Bash completed with no output)")
+    )
+    open_one(path)
+    assert hook.reconcile_waiting(SID, OPENED + 5) is True
+    assert hook.open_dialogs(SID) == []
+    assert posts and posts[-1][2] == {"what": None}
+
+
+def test_reconcile_closes_a_rejected_dialog(tmp_path: Path, posts: list[Any]) -> None:
+    path = transcript(
+        tmp_path,
+        tool_use(),
+        result("The user doesn't want to proceed with this tool use.", error=True),
+        entry([{"type": "text", "text": "[Request interrupted by user for tool use]"}]),
+    )
+    open_one(path)
+    assert hook.reconcile_waiting(SID, OPENED + 5) is True
+    assert hook.open_dialogs(SID) == []
+
+
+def test_reconcile_keeps_an_open_dialog(tmp_path: Path, posts: list[Any]) -> None:
+    path = transcript(tmp_path, entry("hi"), tool_use())
+    open_one(path)
+    assert hook.reconcile_waiting(SID, OPENED + 500) is False
+    assert len(hook.open_dialogs(SID)) == 1
+    assert posts == []
+
+
+def test_reconcile_ignores_a_result_for_another_call(
+    tmp_path: Path, posts: list[Any]
+) -> None:
+    path = transcript(tmp_path, tool_use(), result("done", tool_id="toolu_other"))
+    open_one(path)
+    assert hook.reconcile_waiting(SID, OPENED + 5) is False
+
+
+def test_reconcile_removes_after_two_minutes_when_not_found(
+    tmp_path: Path, posts: list[Any]
+) -> None:
+    path = transcript(tmp_path, entry("hi"))
+    open_one(path)
+    assert hook.reconcile_waiting(SID, OPENED + 119) is False
+    assert len(hook.open_dialogs(SID)) == 1
+    assert hook.reconcile_waiting(SID, OPENED + 121) is True
+    assert hook.open_dialogs(SID) == []
+
+
+def test_reconcile_unreadable_transcript_counts_as_not_found(
+    tmp_path: Path, posts: list[Any]
+) -> None:
+    open_one(tmp_path / "missing.jsonl")
+    assert hook.reconcile_waiting(SID, OPENED + 119) is False
+    assert hook.reconcile_waiting(SID, OPENED + 121) is True
+
+
+def test_reconcile_empty_directory_does_nothing(
+    monkeypatch: pytest.MonkeyPatch, home: Path
+) -> None:
+    def boom(*a: object, **k: object) -> None:
+        raise AssertionError("api called")
+
+    monkeypatch.setattr(hook, "api", boom)
+    assert hook.reconcile_waiting(SID, OPENED) is False
+
+
+def test_dialog_closed_reads_the_newest_matching_call(tmp_path: Path) -> None:
+    key = hook.dialog_key("Bash", TOOL_INPUT)
+    path = transcript(
+        tmp_path,
+        tool_use("toolu_1"),
+        result("ok", tool_id="toolu_1"),
+        entry("a prompt as a plain string"),
+        tool_use("toolu_2"),
+    )
+    assert hook.dialog_closed(path, "Bash", key) is False
+    assert hook.dialog_closed(path, "Bash", "nomatch") is None
+
+
+async def test_adapter_runs_reconcile_at_most_every_ten_seconds(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls: list[tuple[str, float]] = []
+    clock = [100.0]
+    monkeypatch.setattr(
+        adapter,
+        "time",
+        types.SimpleNamespace(monotonic=lambda: clock[0], time=time.time),
+    )
+    monkeypatch.setattr(adapter, "CHANNEL_POLL", 0.01)
+    monkeypatch.setattr(
+        hook, "reconcile_waiting", lambda sid, now: calls.append((sid, now)) or False
+    )
+
+    found = {"agent": "claude-code", "agent_session_id": SID, "session": "2"}
+    resolver = SessionResolver("claude-code", str(tmp_path), wait=0)
+    monkeypatch.setattr(resolver, "target", lambda: found)
+    p = adapter._WakePoller(resolver, False)
+    task = asyncio.get_running_loop().create_task(p._loop())
+    try:
+        await asyncio.sleep(0.2)
+        assert [c[0] for c in calls] == [SID]
+        clock[0] += 9
+        await asyncio.sleep(0.1)
+        assert len(calls) == 1
+        clock[0] += 2
+        await asyncio.sleep(0.1)
+        assert len(calls) == 2
+        found["agent"] = "codex"
+        clock[0] += 60
+        await asyncio.sleep(0.1)
+        assert len(calls) == 2
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task

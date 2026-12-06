@@ -1432,6 +1432,62 @@ def sync_waiting(sid: str, clock: _Clock) -> None:
         text = latest
 
 
+RECONCILE_INTERVAL = 10.0  # seconds between the adapter's reconcile runs
+DIALOG_NOT_FOUND_AFTER = 120.0  # a dialog the transcript never shows goes
+
+
+def dialog_closed(transcript: Path, tool_name: str, key: str) -> bool | None:
+    """Whether the tool call behind a dialog got a result: True closed, False
+    open, None when its tool_use is not in the transcript tail or the file
+    cannot be read."""
+    try:
+        lines = _tail_lines(transcript, TRANSCRIPT_TAIL)
+    except OSError:
+        return None
+    target: str | None = None
+    closed = False
+    for line in lines:
+        obj = _json_line(line)
+        message = obj.get("message") if obj else None
+        content = message.get("content") if isinstance(message, dict) else None
+        if not obj or not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            if obj.get("type") == "assistant" and block.get("type") == "tool_use":
+                if block.get("name") == tool_name and (
+                    dialog_key(tool_name, block.get("input")) == key
+                ):
+                    target, closed = str(block.get("id")), False
+            elif obj.get("type") == "user" and block.get("type") == "tool_result":
+                if target is not None and block.get("tool_use_id") == target:
+                    closed = True
+    return None if target is None else closed
+
+
+def reconcile_waiting(sid: str, now: float) -> bool:
+    """Remove the dialog files whose tool call got a result (a denial fires no
+    hook) or that the transcript never showed within two minutes, then tell
+    the server. True when a file went."""
+    removed = False
+    for dialog in open_dialogs(sid):
+        key, tool = dialog.get("key"), dialog.get("tool_name")
+        path = dialog.get("transcript_path")
+        if not isinstance(key, str) or not isinstance(tool, str):
+            continue
+        state = None
+        if isinstance(path, str) and path:
+            state = dialog_closed(Path(path), tool, key)
+        opened = dialog.get("opened_at")
+        age = now - opened if isinstance(opened, (int, float)) else 0.0
+        if state is True or (state is None and age > DIALOG_NOT_FOUND_AFTER):
+            removed = close_dialogs(sid, key) or removed
+    if removed:
+        sync_waiting(sid, _Clock(HTTP_TIMEOUT))
+    return removed
+
+
 def _waiting_step(name: str, step: Callable[[], object]) -> None:
     try:
         step()
