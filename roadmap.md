@@ -67,7 +67,7 @@ Each release fixes a problem found in daily use; nothing is built ahead of a rea
 
 - Session names from the agent's own title, `machine/repo@name`, and rename from the Claude app.
 
-### v0.12: run the adapter in your own agent
+### v0.12: run the adapter in your own agent (released 2026-11-28)
 
 - `adapter --agent other` with `KAMPUNG_SESSION_FILE`, so another agent host owns the session.
 
