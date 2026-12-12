@@ -4,6 +4,8 @@ All notable changes for people who run a Kampung server or use it from their age
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-12
+
 ### Added
 
 - `list_peers` shows when a session asked its user to approve a step and has not finished it (`waiting`, `waiting_since`): it is waiting for its user, or running the step after approval. The step is its description, the file it reads or edits, the programs it runs, or the tool's name ("using kampung inbox"). `send` says so (`"note": "waiting_for_approval"`) when the message would wake and every live session it can reach is in that state, and the `ambiguous_session` hint names the waiting step. The message is still sent and spends the same budget. Needs the new server (schema 15) and, for Claude Code to report it, the new client: after upgrading the client, rerun `kampung-mcp setup` so it installs the PermissionRequest hook (`kampung-mcp doctor` reports it missing until then).
@@ -436,6 +438,7 @@ All notable changes for people who run a Kampung server or use it from their age
 
 - A page at [kampung-mcp.jztan.com](https://kampung-mcp.jztan.com) that replays Claude Code on a laptop and Codex on a NAS working together on a cited blog section, with stills of two more exchanges (tests that only fail on Windows, a tracker behind the office network), the quick start and the security model.
 
+[1.1.0]: https://github.com/jztan/kampung-mcp/releases/tag/v1.1.0
 [1.0.0]: https://github.com/jztan/kampung-mcp/releases/tag/v1.0.0
 [0.12.0]: https://github.com/jztan/kampung-mcp/releases/tag/v0.12.0
 [0.11.0]: https://github.com/jztan/kampung-mcp/releases/tag/v0.11.0
