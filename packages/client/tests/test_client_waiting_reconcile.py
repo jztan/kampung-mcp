@@ -334,3 +334,10 @@ async def test_a_blocked_reconcile_does_not_delay_wakes_or_repeat(
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
+
+def test_dialog_closed_finds_a_call_larger_than_the_title_tail(tmp_path: Path) -> None:
+    large = {"command": "write", "content": "x" * (100 * 1024)}
+    path = transcript(tmp_path, entry("hi"), tool_use(tool_input=large))
+    key = hook.dialog_key("Bash", large)
+    assert hook.dialog_closed(path, "Bash", key) is False

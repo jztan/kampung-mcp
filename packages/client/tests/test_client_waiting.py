@@ -572,3 +572,34 @@ def test_a_legacy_dialog_without_agent_id_counts_as_main(posts: Posts) -> None:
     ask("Stop", "", None)
     assert hook.open_dialogs(SID) == []
     assert ("/v1/sessions/7/waiting", {"what": None}) in posts.calls
+
+
+def test_identical_calls_by_two_agents_are_two_dialogs(posts: Posts) -> None:
+    for agent in ("a1", "a2"):
+        hook.open_dialog(
+            "cc-1",
+            {"tool_name": "Bash", "tool_input": {"command": "x"}, "agent_id": agent},
+        )
+    assert len(hook.open_dialogs("cc-1")) == 2
+    done = {
+        "session_id": "cc-1",
+        "tool_name": "Bash",
+        "tool_input": {"command": "x"},
+        "agent_id": "a1",
+    }
+    assert hook._close_finished(done) is True
+    assert [d["agent_id"] for d in hook.open_dialogs("cc-1")] == ["a2"]
+
+
+def test_a_failed_repost_after_a_typed_prompt_is_forgotten_as_posted(
+    posts: Posts, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ask_sub(bash("Sub"))
+
+    def refused(method: str, path: str, *args: object, **kwargs: object) -> object:
+        return (429, {}) if path.endswith("/waiting") else (200, {})
+
+    monkeypatch.setattr(hook, "api", refused)
+    prompt("go on")
+    # The server cleared its state, so the record must not claim it still has it.
+    assert not (hook.waiting_dir(SID) / ".posted").exists()

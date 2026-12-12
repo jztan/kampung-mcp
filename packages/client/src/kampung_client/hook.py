@@ -66,6 +66,9 @@ MAX_NOW_CHARS = 80
 # the tail is enough), Codex's thread name in its session index, or
 # KAMPUNG_NAME. Reads are bounded, and any miss means no name.
 TRANSCRIPT_TAIL = 64 * 1024
+# A dialog's tool call can be a large line (a whole file in a Write), so the
+# search for it reads far more than the search for a title does.
+DIALOG_TAIL = 4 * 1024 * 1024
 CODEX_INDEX_TAIL = 1024 * 1024
 MAX_TITLE_CHARS = 200
 _PATCH_FILE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$", re.M)
@@ -1325,7 +1328,7 @@ def _close_finished(event: Event) -> bool:
     if not waiting_dir(sid).is_dir():
         return False
     key = dialog_key(str(event.get("tool_name", "")), event.get("tool_input"))
-    return close_dialogs(sid, key)
+    return close_dialogs(sid, dialog_name(key, _agent_id(event)))
 
 
 def on_user_prompt(event: Event, clock: _Clock) -> dict[str, object] | None:
@@ -1354,7 +1357,12 @@ def on_user_prompt(event: Event, clock: _Clock) -> dict[str, object] | None:
     sid = str(event["session_id"])
     close_dialogs(sid, main_only=True)
     if open_dialogs(sid):
-        _waiting_step("UserPromptSubmit", lambda: sync_waiting(sid, clock))
+
+        def repost() -> None:
+            _record_posted(sid, None)  # so a failed post is tried again
+            sync_waiting(sid, clock)
+
+        _waiting_step("UserPromptSubmit", repost)
     else:
         shutil.rmtree(waiting_dir(sid), ignore_errors=True)
     return None
@@ -1379,6 +1387,14 @@ def dialog_key(tool_name: str, tool_input: object) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
+def dialog_name(key: str, agent_id: object) -> str:
+    """A dialog's file name without .json. Two agents can ask for the same
+    call, so a subagent's carries its agent id."""
+    if isinstance(agent_id, str) and agent_id:
+        return f"{key}-{_wake_name(agent_id)}"
+    return key
+
+
 def open_dialog(sid: str, event: Event) -> None:
     tool = str(event.get("tool_name", ""))
     key = dialog_key(tool, event.get("tool_input"))
@@ -1394,7 +1410,7 @@ def open_dialog(sid: str, event: Event) -> None:
     }
     temp = folder / f"{key}.{secrets.token_hex(4)}.tmp"
     temp.write_text(json.dumps(data))
-    os.replace(temp, folder / f"{key}.json")
+    os.replace(temp, folder / f"{dialog_name(key, data['agent_id'])}.json")
 
 
 def _agent_id(event: Event) -> str | None:
@@ -1413,14 +1429,14 @@ def _dialog_transcript(event: Event) -> object:
     return path
 
 
-def close_dialogs(sid: str, key: str | None = None, main_only: bool = False) -> bool:
-    """Remove one dialog (by key) or all of them. With main_only, keep the
+def close_dialogs(sid: str, name: str | None = None, main_only: bool = False) -> bool:
+    """Remove one dialog (by dialog_name) or all of them. With main_only, keep the
     subagents' dialogs: a file without agent_id (written before the field
     existed) counts as the main agent's. True if any file went."""
     folder = waiting_dir(sid)
     removed = False
     try:
-        names = [f"{key}.json"] if key is not None else os.listdir(folder)
+        names = [f"{name}.json"] if name is not None else os.listdir(folder)
     except OSError:
         return False
     for name in names:
@@ -1533,7 +1549,7 @@ def dialog_closed(transcript: Path, tool_name: str, key: str) -> bool | None:
     open, None when its tool_use is not in the transcript tail or the file
     cannot be read."""
     try:
-        lines = _tail_lines(transcript, TRANSCRIPT_TAIL)
+        lines = _tail_lines(transcript, DIALOG_TAIL)
     except OSError:
         return None
     target: str | None = None
@@ -1578,7 +1594,8 @@ def reconcile_waiting(sid: str, now: float) -> bool:
         opened = dialog.get("opened_at")
         age = now - opened if isinstance(opened, (int, float)) else 0.0
         if state is True or (state is None and age > DIALOG_NOT_FOUND_AFTER):
-            removed = close_dialogs(sid, key) or removed
+            name = dialog_name(key, dialog.get("agent_id"))
+            removed = close_dialogs(sid, name) or removed
     if removed or _posted(sid) != _newest_text(sid):
         sync_waiting(sid, _Clock(HTTP_TIMEOUT))
     return removed
