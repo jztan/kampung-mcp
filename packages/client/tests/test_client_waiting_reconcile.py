@@ -138,7 +138,7 @@ def test_a_failed_clear_is_repaired_by_the_next_reconcile(
     except hook.HookError:
         pass
     assert hook.open_dialogs(SID) == []
-    assert _posted() == {"what": "Create directory ok1"}
+    assert _posted() == {}  # unknown, so it is posted again
     api.fail, api.calls = None, []
     assert hook.reconcile_waiting(SID, OPENED + 15) is False
     assert api.calls == [{"what": None}]
@@ -161,7 +161,7 @@ def test_a_failed_set_is_repaired_by_the_next_reconcile(
         hook.sync_waiting(SID, hook._Clock(5))
     except hook.HookError:
         pass
-    assert _posted() is None
+    assert _posted() == {}
     api.fail, api.calls = None, []
     assert hook.reconcile_waiting(SID, OPENED + 5) is False
     assert api.calls == [{"what": "Create directory ok1"}]

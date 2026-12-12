@@ -1357,12 +1357,7 @@ def on_user_prompt(event: Event, clock: _Clock) -> dict[str, object] | None:
     sid = str(event["session_id"])
     close_dialogs(sid, main_only=True)
     if open_dialogs(sid):
-
-        def repost() -> None:
-            _record_posted(sid, None)  # so a failed post is tried again
-            sync_waiting(sid, clock)
-
-        _waiting_step("UserPromptSubmit", repost)
+        _waiting_step("UserPromptSubmit", lambda: sync_waiting(sid, clock))
     else:
         shutil.rmtree(waiting_dir(sid), ignore_errors=True)
     return None
@@ -1507,15 +1502,18 @@ def _posted(sid: str) -> object:
 
 
 def _record_posted(sid: str, text: str | None) -> None:
-    folder = waiting_dir(sid)
-    path = folder / POSTED
     if text is None:
-        path.unlink(missing_ok=True)
+        (waiting_dir(sid) / POSTED).unlink(missing_ok=True)
         return
+    _write_posted(sid, {"what": text})
+
+
+def _write_posted(sid: str, record: dict[str, str]) -> None:
+    folder = waiting_dir(sid)
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     temp = folder / f"{POSTED}.{secrets.token_hex(4)}.tmp"
-    temp.write_text(json.dumps({"what": text}))
-    os.replace(temp, path)
+    temp.write_text(json.dumps(record))
+    os.replace(temp, folder / POSTED)
 
 
 def sync_waiting(sid: str, clock: _Clock) -> None:
@@ -1529,6 +1527,9 @@ def sync_waiting(sid: str, clock: _Clock) -> None:
     path = f"/v1/sessions/{data['session']}/waiting"
     text = _newest_text(sid)
     for _ in range(2):
+        # Until a 200 says otherwise the server's state is unknown: it may
+        # save a post whose answer is lost. An unknown record is retried.
+        _write_posted(sid, {})
         status, _ = api("POST", path, {"what": text}, clock.timeout())
         if status != 200:
             _log("waiting", HookError(f"POST {path}: HTTP {status}"))
