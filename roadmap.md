@@ -78,6 +78,10 @@ Each release fixes a problem found in daily use; nothing is built ahead of a rea
 - [x] Linux and Windows verified on real machines.
 - [x] Idle wake without a flag labelled "dangerous".
 
+### v1.1: see who is waiting for you (released 2026-12-12)
+
+- Peers see when a Claude Code session is waiting for its user to approve a step.
+
 ## Easier to try, and real feedback
 
 A separate track. Its open items carry on after v1.0.
