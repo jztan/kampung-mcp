@@ -1357,7 +1357,13 @@ def on_user_prompt(event: Event, clock: _Clock) -> dict[str, object] | None:
     sid = str(event["session_id"])
     close_dialogs(sid, main_only=True)
     if open_dialogs(sid):
-        _waiting_step("UserPromptSubmit", lambda: sync_waiting(sid, clock))
+
+        def repost() -> None:
+            # Unlinking works on a full disk, where writing the marker fails.
+            _record_posted(sid, None)
+            sync_waiting(sid, clock)
+
+        _waiting_step("UserPromptSubmit", repost)
     else:
         shutil.rmtree(waiting_dir(sid), ignore_errors=True)
     return None
@@ -1909,13 +1915,15 @@ def main(argv: list[str] | None = None, stdin: TextIO | None = None) -> int:
         clock = _Clock(deadline)
         load_config()  # report a broken config before anything else
 
-        def run() -> None:
+        def run(event: Event) -> None:
+            # Its own argument: a thread that starts after the deadline must
+            # not pick up the copy made below.
             try:
                 result.append(handler(event, clock))
             except BaseException as e:  # noqa: BLE001 - reported below
                 errors.append(e)
 
-        worker = threading.Thread(target=run, daemon=True)
+        worker = threading.Thread(target=run, args=(event,), daemon=True)
         worker.start()
         worker.join(deadline)
         if worker.is_alive():
