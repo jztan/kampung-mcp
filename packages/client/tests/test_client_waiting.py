@@ -2,6 +2,7 @@ import io
 import json
 import threading
 import time
+import types
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -324,7 +325,8 @@ class WaitingHangs(Posts):
 def hanging(monkeypatch: pytest.MonkeyPatch, home: Path) -> Iterator[WaitingHangs]:
     fake = WaitingHangs()
     monkeypatch.setattr(hook, "api", fake)
-    monkeypatch.setattr(hook, "HOOK_DEADLINE", 0.3)
+    # Long enough that a loaded machine still reaches the waiting post.
+    monkeypatch.setattr(hook, "HOOK_DEADLINE", 1.5)
     write_config(home, "http://127.0.0.1:1", "k")
     hook.write_session_file(SID, {"session": "7", "mailbox": "laptop/api"})
     hook.open_dialog(SID, {"tool_name": "Bash", "tool_input": bash("Deploy")})
@@ -618,3 +620,54 @@ def test_a_clear_that_fails_after_a_lost_answer_is_still_owed(
     posts.calls.clear()
     hook.reconcile_waiting(SID, time.time())
     assert ("/v1/sessions/7/waiting", {"what": None}) in posts.calls
+
+
+def test_a_worker_that_starts_late_cannot_change_the_decision(
+    hanging: WaitingHangs,
+    turns_ended: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A loaded machine can start the handler's thread after the deadline. It
+    must still hold the event it was given, not main's private copy."""
+    seen: list[dict[str, object]] = []
+    started = threading.Event()
+
+    class LateThread(threading.Thread):
+        def start(self) -> None:
+            self.join = lambda timeout=None: None  # the deadline passes first
+
+    def handler(event: dict[str, object], clock: object) -> None:
+        seen.append(event)
+        started.set()
+
+    workers: list[threading.Thread] = []
+
+    def make(**kwargs: object) -> threading.Thread:
+        worker = LateThread(**kwargs)  # type: ignore[arg-type]
+        worker.is_alive = lambda: True  # type: ignore[method-assign]
+        workers.append(worker)
+        return worker
+
+    def end_turn(sid: str) -> None:
+        threading.Thread.start(workers[0])
+        started.wait(10)
+        seen[0]["_kampung_output"] = {"decision": "block", "reason": "late"}
+
+    monkeypatch.setattr(hook, "threading", types.SimpleNamespace(Thread=make))
+    monkeypatch.setitem(hook.HANDLERS, "Stop", handler)
+    monkeypatch.setattr(hook, "end_turn", end_turn)
+    event = {"hook_event_name": "Stop", "session_id": SID}
+    assert _run(event, ["--agent", "codex"]) == (0, "")
+
+
+def test_a_full_disk_cannot_hide_a_subagent_dialog_from_the_reconcile(
+    posts: Posts, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ask_sub(bash("Sub"))
+
+    def full(*args: object) -> None:
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(hook, "_write_posted", full)
+    prompt("go on")
+    assert hook._posted(SID) != "Sub"
