@@ -185,7 +185,7 @@ def test_a_refused_post_is_logged_and_not_recorded(
     hook.write_session_file(SID, {"session": "7"})
     monkeypatch.setattr(hook, "api", lambda *a, **k: (429, {"error": "slow down"}))
     ask("PermissionRequest", "Bash", bash("Deploy staging"))
-    assert not (hook.waiting_dir(SID) / ".posted").exists()
+    assert hook._posted(SID) != "Deploy staging"
     log = (hook.cache_dir() / "hooks.log").read_text().splitlines()
     assert len(log) == 1 and "HTTP 429" in log[0] and "/waiting" in log[0]
 
@@ -602,4 +602,19 @@ def test_a_failed_repost_after_a_typed_prompt_is_forgotten_as_posted(
     monkeypatch.setattr(hook, "api", refused)
     prompt("go on")
     # The server cleared its state, so the record must not claim it still has it.
-    assert not (hook.waiting_dir(SID) / ".posted").exists()
+    assert hook._posted(SID) != "Sub"
+
+
+def test_a_clear_that_fails_after_a_lost_answer_is_still_owed(
+    posts: Posts, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def lost(*args: object, **kwargs: object) -> object:
+        raise hook.HookError("timed out")  # the server may have saved it
+
+    monkeypatch.setattr(hook, "api", lost)
+    ask("PermissionRequest", "Bash", bash("Deploy"))
+    ask("PostToolUse", "Bash", bash("Deploy"))
+    monkeypatch.setattr(hook, "api", posts)
+    posts.calls.clear()
+    hook.reconcile_waiting(SID, time.time())
+    assert ("/v1/sessions/7/waiting", {"what": None}) in posts.calls
