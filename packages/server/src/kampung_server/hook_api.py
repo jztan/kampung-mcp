@@ -261,6 +261,25 @@ def register_hook_routes(mcp: FastMCP, deps: ServerDeps) -> None:
 
         return await _run(deps, request, handler, read_body=True, body_optional=True)
 
+    @mcp.custom_route("/v1/sessions/{id}/waiting", methods=["POST"])
+    async def waiting(request: Request) -> JSONResponse:
+        def handler(
+            conn: sqlite3.Connection, machine: Machine, b: dict[str, Any]
+        ) -> dict[str, Any]:
+            now = deps.clock()
+            deps.waiting_limiter.check(machine.id, now)
+            s = sessions.resolve(conn, machine, _session_id(request), now)
+            what = b.get("what")
+            with db.transaction(conn):
+                if what is None:
+                    sessions.clear_waiting(conn, s.id)
+                    return {"waiting": None}
+                text = sessions.checked_waiting(what)
+                sessions.set_waiting(conn, s.id, text, now)
+            return {"waiting": text}
+
+        return await _run(deps, request, handler, read_body=True, body_optional=True)
+
     @mcp.custom_route("/v1/sessions/{id}/peek", methods=["GET"])
     async def peek(request: Request) -> JSONResponse:
         def handler(

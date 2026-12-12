@@ -52,6 +52,14 @@ def test_uninstall_restores_settings_to_what_they_were(
     assert json.loads(path.read_text()) == before
 
 
+def test_uninstall_removes_permission_request(home: Path, server: LiveServer) -> None:
+    setup.run_setup(server.url, server.keys["laptop"], ["claude-code"], Recorder())
+    path = _claude_settings(home)
+    assert "PermissionRequest" in json.loads(path.read_text())["hooks"]
+    setup.uninstall(Recorder())
+    assert "PermissionRequest" not in json.loads(path.read_text()).get("hooks", {})
+
+
 def test_uninstall_removes_files_setup_created(home: Path, server: LiveServer) -> None:
     setup.run_setup(
         server.url, server.keys["laptop"], ["claude-code", "codex"], Recorder()

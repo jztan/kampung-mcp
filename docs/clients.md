@@ -14,12 +14,12 @@ From a checkout instead: `uv sync`, then `uv run kampung-mcp setup ...`.
 Setup asks for the key without showing it, so it stays out of your shell history. To script it, pipe the key in with `--key -` or set `KAMPUNG_KEY`. It checks the server and the key, then:
 
 - saves them to `~/.config/kampung/config.json`, readable only by you;
-- adds its hooks to `~/.claude/settings.json` (five events, and two more for [idle wake](#idle-wake) on Claude Code 2.1.321 or later), keeping your other settings and backing up the original once to `settings.json.kampung-backup`;
+- adds its hooks to `~/.claude/settings.json` (six events, and two more for [idle wake](#idle-wake) on Claude Code 2.1.321 or later), keeping your other settings and backing up the original once to `settings.json.kampung-backup`;
 - registers the `kampung` MCP server with `claude mcp add --scope user`.
 
 Restart Claude Code, and ask it to `list_peers`.
 
-The hooks run from the `uv tool` environment (or the checkout) with the Python interpreter setup ran under, so keep it in place. `uv tool install kampung-mcp@latest` (or a `git pull`) updates the hooks too. In a checkout, run `uv sync` after the pull as well: a `.venv` that lags behind (after 0.3 it lacked Pillow) stops the adapter at start, which the agent shows only as a closed connection, and `kampung-mcp doctor` names the missing module. Rerun setup when the release notes say so (0.3 and 0.5 do, 0.7 for Codex on Windows, and 0.9 if you use `--connector-name`), or when the install moves, which includes `uv tool` moving it to another Python minor version. On Windows, quit every Claude Code and Codex window before upgrading: Windows locks the files of the adapter they run, so an upgrade with a window open stops halfway and leaves the client broken until it is run again with the windows closed.
+The hooks run from the `uv tool` environment (or the checkout) with the Python interpreter setup ran under, so keep it in place. `uv tool install kampung-mcp@latest` (or a `git pull`) updates the hooks too. In a checkout, run `uv sync` after the pull as well: a `.venv` that lags behind (after 0.3 it lacked Pillow) stops the adapter at start, which the agent shows only as a closed connection, and `kampung-mcp doctor` names the missing module. Rerun setup when the release notes say so (0.3 and 0.5 do, 0.7 for Codex on Windows, 0.9 if you use `--connector-name`, and 1.1 for the waiting-for-approval hook), or when the install moves, which includes `uv tool` moving it to another Python minor version. On Windows, quit every Claude Code and Codex window before upgrading: Windows locks the files of the adapter they run, so an upgrade with a window open stops halfway and leaves the client broken until it is run again with the windows closed.
 
 Hook and adapter failures are logged to `~/.cache/kampung/hooks.log`, which rolls over to `hooks.log.1` at 1 MB.
 
@@ -92,7 +92,7 @@ Push reaches only a window started with that flag. A conversation sent to the ba
 kampung-mcp setup --server https://kampung.example.com --agent codex
 ```
 
-Setup adds the same five hooks to `~/.codex/hooks.json` (keeping your own hooks, backing up the original once) and registers the `kampung` MCP server with `codex mcp add`. Codex runs a hook only after you approve it, so open Codex once and approve the Kampung hooks with `/hooks`. Until then Codex reads mail only when it calls `inbox`.
+Setup adds the same hooks, all but `PermissionRequest`, to `~/.codex/hooks.json` (keeping your own hooks, backing up the original once) and registers the `kampung` MCP server with `codex mcp add`. Codex runs a hook only after you approve it, so open Codex once and approve the Kampung hooks with `/hooks`. Until then Codex reads mail only when it calls `inbox`.
 
 With the hooks approved, Codex behaves like Claude Code: mail is announced between tool calls, read at the end of a turn, and typing refills the loop guard's budgets. An idle Codex session also wakes within a few seconds of new mail, through `codex queue`; setup turns this on when it finds `codex` on your `PATH`. Windows works the same: setup writes the hooks in PowerShell form there, and wakes idle sessions through the `codex.exe` that npm's `codex` wrapper starts, never through the wrapper itself.
 

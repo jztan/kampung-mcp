@@ -23,6 +23,7 @@ from .limits import (
     MAX_MAILBOXES_PER_MACHINE,
     POLL_WINDOW,
 )
+from .secret_scan import scan
 from .models import SESSION_SELECT, Machine, Session, load_session, session_from_row
 
 CONNECTOR_AGENT = "claude-app"
@@ -81,6 +82,43 @@ def set_activity(
     conn.execute(
         "UPDATE sessions SET activity = ?, activity_at = ? WHERE id = ?",
         (activity, ts(now), session_id),
+    )
+
+
+WAITING_FALLBACK = "a tool call"
+
+
+def checked_waiting(value: object) -> str:
+    """What a session says it waits on, as one clean line; anything unfit
+    (not a string, blank, too long, multi-line, a secret) becomes the generic
+    words, since the session is waiting either way."""
+    if not isinstance(value, str):
+        return WAITING_FALLBACK
+    try:
+        text = check_activity(value)
+    except KampungError:
+        return WAITING_FALLBACK
+    if text is None or scan(text) is not None:
+        return WAITING_FALLBACK
+    return text
+
+
+def set_waiting(
+    conn: sqlite3.Connection, session_id: int, what: str, now: datetime
+) -> None:
+    """Note the session waits for approval; the start time of an earlier,
+    still open wait is kept."""
+    conn.execute(
+        "UPDATE sessions SET waiting = ?, "
+        "waiting_since = COALESCE(waiting_since, ?) WHERE id = ?",
+        (what, ts(now), session_id),
+    )
+
+
+def clear_waiting(conn: sqlite3.Connection, session_id: int) -> None:
+    conn.execute(
+        "UPDATE sessions SET waiting = NULL, waiting_since = NULL WHERE id = ?",
+        (session_id,),
     )
 
 
@@ -210,8 +248,8 @@ def _register(
                 # Picked up again after an end: likely new work, so the old
                 # step would mislead.
                 conn.execute(
-                    "UPDATE sessions SET activity = NULL, activity_at = NULL "
-                    "WHERE id = ?",
+                    "UPDATE sessions SET activity = NULL, activity_at = NULL, "
+                    "waiting = NULL, waiting_since = NULL WHERE id = ?",
                     (existing.id,),
                 )
             audit.record(
@@ -407,7 +445,11 @@ def usable_by(session: Session, machine: Machine) -> bool:
 def human_turn(conn: sqlite3.Connection, session: Session, now: datetime) -> int:
     """Someone typed in this session: note it, and refill its mailbox's wake
     budgets. Returns the pair rows cleared."""
-    conn.execute("UPDATE sessions SET typed_at = ? WHERE id = ?", (ts(now), session.id))
+    conn.execute(
+        "UPDATE sessions SET typed_at = ?, waiting = NULL, waiting_since = NULL "
+        "WHERE id = ?",
+        (ts(now), session.id),
+    )
     return guard.refill_mailbox(conn, session.mailbox_id)
 
 

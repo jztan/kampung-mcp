@@ -158,6 +158,30 @@ def test_setup_runs_claude_hooks_in_powershell_on_windows(
         assert entry["command"] == setup.powershell_hook_command(hook.__file__)
 
 
+def test_setup_adds_permission_request_for_claude_code(
+    home: Path, server: LiveServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(setup, "_windows", lambda: False)
+    run_setup(server.url, server.keys["laptop"], ["claude-code"], Recorder())
+    [only] = settings(home)["hooks"]["PermissionRequest"]
+    [entry] = only["hooks"]
+    assert entry["command"] == setup.hook_command(hook.__file__)
+    assert "shell" not in entry
+    monkeypatch.setattr(setup, "_windows", lambda: True)
+    run_setup(server.url, server.keys["laptop"], ["claude-code"], Recorder())
+    [only] = settings(home)["hooks"]["PermissionRequest"]
+    [entry] = only["hooks"]
+    assert entry["shell"] == "powershell"
+    assert entry["command"] == setup.powershell_hook_command(hook.__file__)
+
+
+def test_codex_hooks_have_no_permission_request(
+    home: Path, server: LiveServer, codex_at: str
+) -> None:
+    run_setup(server.url, server.keys["laptop"], ["codex"], Recorder())
+    assert "PermissionRequest" not in codex_hooks(home)["hooks"]
+
+
 def test_setup_names_no_shell_elsewhere(
     home: Path, server: LiveServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -658,6 +682,7 @@ def test_setup_codex_only_leaves_claude_settings_alone(
 # Idle wake: the version floor, the new entries, the wake wrapper -----------
 
 IDLE_EVENTS = ["FileChanged", "CwdChanged"]
+CLAUDE_EVENTS = EVENTS + ["PermissionRequest"]
 OLD_HINT = "until you type"
 ReadVersion = Callable[[], "tuple[int, int, int] | None"]
 
@@ -684,6 +709,7 @@ def test_claude_hook_items_spell_out_the_entries() -> None:
         "Stop": [plain],
         "SessionEnd": [plain],
         "PostToolUse": [plain],
+        "PermissionRequest": [plain],
         "FileChanged": [wake, plain],
         "CwdChanged": [plain],
     }
@@ -714,6 +740,7 @@ def test_claude_hook_items_for_powershell() -> None:
         "Stop": [plain],
         "SessionEnd": [plain],
         "PostToolUse": [plain],
+        "PermissionRequest": [plain],
         "FileChanged": [wake, plain],
         "CwdChanged": [plain],
     }
@@ -731,7 +758,7 @@ def test_claude_hook_items_without_idle_wake_are_the_five_plain_entries(
     item = {"type": "command", "command": command, "timeout": 5}
     if windows:
         item["shell"] = "powershell"
-    assert setup.claude_hook_items(False, windows) == {e: [item] for e in EVENTS}
+    assert setup.claude_hook_items(False, windows) == {e: [item] for e in CLAUDE_EVENTS}
 
 
 @pytest.mark.parametrize("windows", [False, True])
@@ -752,9 +779,9 @@ def test_setup_at_the_floor_writes_the_idle_wake_entries(
         claude_version=version,
     )
     items = setup.claude_hook_items(True, windows)
-    assert sorted(items) == sorted(EVENTS + IDLE_EVENTS)
+    assert sorted(items) == sorted(CLAUDE_EVENTS + IDLE_EVENTS)
     hooks = settings(home)["hooks"]
-    for event in EVENTS + IDLE_EVENTS:
+    for event in CLAUDE_EVENTS + IDLE_EVENTS:
         assert hooks[event] == [{"hooks": items[event]}]
     assert (
         "Idle wake is on: an idle Claude Code session, also one in the "
@@ -795,7 +822,7 @@ def test_setup_under_the_floor_writes_none_of_them(
         claude_version=version,
     )
     hooks = settings(home)["hooks"]
-    assert sorted(hooks) == sorted(EVENTS)
+    assert sorted(hooks) == sorted(CLAUDE_EVENTS)
     for event in EVENTS:
         assert hooks[event] == [{"hooks": setup.claude_hook_items(False, False)[event]}]
     assert "--idle-wake" not in json.dumps(hooks)
@@ -873,7 +900,7 @@ def test_setup_is_idempotent_with_idle_wake(home: Path, server: LiveServer) -> N
         )
         seen.append(settings(home))
     assert seen[0] == seen[1]
-    assert all(len(seen[1]["hooks"][e]) == 1 for e in EVENTS + IDLE_EVENTS)
+    assert all(len(seen[1]["hooks"][e]) == 1 for e in CLAUDE_EVENTS + IDLE_EVENTS)
 
 
 def test_setup_keeps_other_tools_hooks_on_the_new_events(

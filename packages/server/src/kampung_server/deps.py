@@ -27,6 +27,12 @@ def _human_turn_limiter() -> RateLimiter:
     )
 
 
+def _waiting_limiter() -> RateLimiter:
+    return RateLimiter(
+        HUMAN_TURN_RATE, hint="Too many waiting reports; try again in a minute."
+    )
+
+
 def stream_limiter() -> RateLimiter:
     return RateLimiter(
         STREAM_CONNECT_RATE, hint="Too many event stream connects; poll instead."
@@ -56,6 +62,7 @@ class ServerDeps:
     public_url: str | None = None
     register_limiter: RateLimiter = field(default_factory=_register_limiter)
     human_turn_limiter: RateLimiter = field(default_factory=_human_turn_limiter)
+    waiting_limiter: RateLimiter = field(default_factory=_waiting_limiter)
     stream_limiter: RateLimiter = field(default_factory=stream_limiter)
     peek_limiter: RateLimiter = field(default_factory=peek_limiter)
     end_limiter: RateLimiter = field(default_factory=end_limiter)

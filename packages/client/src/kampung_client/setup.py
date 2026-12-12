@@ -22,6 +22,8 @@ from . import hook
 Runner = Callable[[list[str]], int]
 Version = tuple[int, int, int]
 EVENTS = ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd", "PostToolUse")
+# Claude Code only: a permission dialog opened (Codex has no such event).
+CLAUDE_ONLY_EVENTS = ("PermissionRequest",)
 # Claude Code only, and only with idle wake: the watched wake file changed, and
 # the working directory changed (which drops the watch, so a hook renews it).
 IDLE_WAKE_EVENTS = ("FileChanged", "CwdChanged")
@@ -162,7 +164,7 @@ def claude_hook_items(
         return made
 
     plain = command(hook.__file__)
-    items = {event: [item(plain)] for event in EVENTS}
+    items = {event: [item(plain)] for event in EVENTS + CLAUDE_ONLY_EVENTS}
     if idle_wake:
         items["SessionStart"] = [item(command(hook.__file__, "--idle-wake"))]
         items["FileChanged"] = [
@@ -295,7 +297,7 @@ def _load_hooks_file(path: Path) -> dict[str, Any]:
     hooks = data.get("hooks", {}) if isinstance(data, dict) else None
     if not isinstance(data, dict) or not isinstance(hooks, dict):
         raise SetupError(f"{path} has an unexpected shape; fix it and rerun.")
-    for event in EVENTS + IDLE_WAKE_EVENTS:
+    for event in EVENTS + CLAUDE_ONLY_EVENTS + IDLE_WAKE_EVENTS:
         if not isinstance(hooks.get(event, []), list):
             raise SetupError(
                 f"{path}: hooks.{event} should be a list; fix it and rerun."
@@ -343,7 +345,7 @@ def _merge_hooks(
         if not backup.exists():
             shutil.copyfile(path, backup)
     hooks = data.setdefault("hooks", {})
-    for event in EVENTS + IDLE_WAKE_EVENTS:
+    for event in EVENTS + CLAUDE_ONLY_EVENTS + IDLE_WAKE_EVENTS:
         stripped = (_strip_ours(e) for e in hooks.get(event, []))
         entries = [e for e in stripped if e is not None]
         if event in items:
@@ -603,7 +605,7 @@ def _strip_file(
     before = json.loads(json.dumps(data))
     hooks = data.get("hooks")
     if isinstance(hooks, dict):
-        for event in EVENTS + IDLE_WAKE_EVENTS:
+        for event in EVENTS + CLAUDE_ONLY_EVENTS + IDLE_WAKE_EVENTS:
             if event not in hooks:
                 continue
             stripped = (_strip_ours(e) for e in hooks[event])
