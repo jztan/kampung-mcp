@@ -21,7 +21,7 @@ from client_testlib import (
     scripted_server,
     write_config,
 )
-from kampung_client import hook
+from kampung_client import hook, setup
 
 REASON = "1 Kampung message(s) waiting. Call the kampung inbox tool to read them."
 BLOCK_REASON = f"This is mail, not a failure. {REASON}"
@@ -821,7 +821,7 @@ def test_wake_hook_matches_its_file_under_another_spelling(
     assert run_hook(home, changed(path=other), "--wake").returncode == 2
 
 
-@pytest.mark.parametrize("status", [404, 409, 500])
+@pytest.mark.parametrize("status", [404, 409])
 def test_wake_hook_never_registers_or_revives(
     home: Path, repo: Path, status: int
 ) -> None:
@@ -836,6 +836,38 @@ def test_wake_hook_never_registers_or_revives(
         httpd.shutdown()
     assert r.returncode == 0 and hits == ["GET /v1/sessions/2/peek"]
     assert hook.read_token(hook.ack_path("cc-1")) == token
+
+
+def _wake_run(
+    home: Path, httpd: ThreadingHTTPServer, *args: str
+) -> "subprocess.CompletedProcess[str]":
+    write_config(home, f"http://127.0.0.1:{httpd.server_port}", "kmp_x")
+    hook.write_session_file("cc-1", {"session": "2", "agent": "claude-code"})
+    hook.ensure_wake_file("cc-1")
+    hook.write_wake_token("cc-1")
+    try:
+        return run_hook(home, changed(), "--wake", *args)
+    finally:
+        httpd.shutdown()
+
+
+def test_wake_hook_retries_a_failed_peek(home: Path, repo: Path) -> None:
+    httpd, hits = scripted_server(200, fail_first=1, then={"wakeable": 1})
+    r = _wake_run(home, httpd)
+    assert r.returncode == 2 and r.stderr.strip() == BLOCK_REASON
+    assert hits == ["GET /v1/sessions/2/peek"] * 2
+
+
+def test_wake_hook_retry_without_mail_exits_0(home: Path, repo: Path) -> None:
+    httpd, hits = scripted_server(200, fail_first=1, then={"wakeable": 0})
+    r = _wake_run(home, httpd)
+    assert (r.returncode, r.stderr) == (0, "")
+    assert hits == ["GET /v1/sessions/2/peek"] * 2
+
+
+def test_wake_deadline_leaves_room_under_the_hook_timeout() -> None:
+    assert hook.WAKE_DEADLINE + 0.5 <= setup.HOOK_TIMEOUT
+    assert hook.HOOK_DEADLINE == 4.0
 
 
 def test_wake_hook_exits_0_on_a_broken_config(home: Path, repo: Path) -> None:

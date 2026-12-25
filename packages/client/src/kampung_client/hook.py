@@ -36,6 +36,10 @@ _NAME_BAD = re.compile(r"[^A-Za-z0-9._-]")
 
 HTTP_TIMEOUT = 2.0
 HOOK_DEADLINE = 4.0
+# The wake hook is async, so nobody waits on it: it may take longer. 0.7 s
+# stays for interpreter startup under Claude Code's 5 s hook timeout.
+WAKE_DEADLINE = 4.3
+WAKE_PEEK_TRIES = 2  # peeks the wake hook makes before it gives up
 NUDGE_INTERVAL = 30.0  # seconds between mid-turn peeks per session
 # A Codex turn mark with no hook activity for this long counts as idle: an
 # interrupted turn may never fire Stop.
@@ -1785,6 +1789,20 @@ def peek_only(event: Event, clock: _Clock) -> dict[str, object] | None:
     return body if status == 200 else None
 
 
+def peek_for_wake(event: Event, clock: _Clock) -> dict[str, object] | None:
+    """peek_only, tried again after a network error or a 5xx answer, up to
+    WAKE_PEEK_TRIES times; the last such error is raised. None (no session file,
+    or the server refused) is never retried."""
+    error: HookError | None = None
+    for _ in range(WAKE_PEEK_TRIES):
+        try:
+            return peek_only(event, clock)
+        except HookError as e:
+            error = e
+    assert error is not None
+    raise error
+
+
 def on_cwd_changed(event: Event, clock: _Clock) -> dict[str, object] | None:
     # Claude Code drops the watch when the working directory changes.
     return watch_output(event, "CwdChanged")
@@ -1813,7 +1831,7 @@ def on_file_changed(event: Event, clock: _Clock) -> dict[str, object] | None:
     # Ack first: any failure from here on exits 0, so a change that was not
     # acked never also wakes, and the adapter's fallback cannot double it.
     write_ack(sid)
-    body = peek_only(event, clock)
+    body = peek_for_wake(event, clock)
     wakeable = int(str(body.get("wakeable", 0))) if body else 0
     if wakeable > 0:
         raise Wake(STOP_BLOCK_REASON.format(n=wakeable))
@@ -1903,6 +1921,8 @@ def main(argv: list[str] | None = None, stdin: TextIO | None = None) -> int:
         if not isinstance(event, dict):
             raise HookError("hook input is not a JSON object")
         name = str(event.get("hook_event_name", "unknown"))
+        if args.wake and name == "FileChanged":
+            deadline = WAKE_DEADLINE
         handler = HANDLERS.get(name)
         if handler is None:
             return 0
