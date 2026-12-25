@@ -1833,15 +1833,19 @@ def on_file_changed(event: Event, clock: _Clock) -> dict[str, object] | None:
         return None
     if not idle_wake_on(_agent(event), sid) or not _same_file(changed, wake_path(sid)):
         return None
-    # Ack first: any failure from here on exits 0, so a change that was not
-    # acked never also wakes, and the adapter's fallback cannot double it.
+    # Ack first: a change that was not acked never also wakes, and the
+    # adapter's fallback cannot double it.
     write_ack(sid)
+    # `main` reads this when the deadline passes with the peek unanswered.
+    event["_kampung_wake_blind"] = True
     try:
         body = peek_for_wake(event, clock)
     except HookError:
         # The adapter saw wakeable mail and the ack is written: a wake lost
         # here is lost for good, while a spurious one costs an empty inbox.
         raise Wake(WAKE_BLIND_REASON) from None
+    finally:
+        event["_kampung_wake_blind"] = False
     wakeable = int(str(body.get("wakeable", 0))) if body else 0
     if wakeable > 0:
         raise Wake(STOP_BLOCK_REASON.format(n=wakeable))
@@ -1960,6 +1964,8 @@ def main(argv: list[str] | None = None, stdin: TextIO | None = None) -> int:
             # Decide once: the worker may still write to the event it holds,
             # so the turn check and the fallback print below read one copy.
             event = dict(event)
+            if event.get("_kampung_wake_blind") is True:
+                raise Wake(WAKE_BLIND_REASON)
             if (
                 agent == "codex"
                 and name == "Stop"

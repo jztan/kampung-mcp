@@ -930,7 +930,7 @@ def test_wake_hook_that_cannot_ack_does_not_wake(
     assert "FileChanged" in (home / ".cache" / "kampung" / "hooks.log").read_text()
 
 
-def test_wake_hook_exits_0_past_the_deadline(
+def test_wake_hook_wakes_when_the_peek_outlasts_the_deadline(
     home: Path,
     server: LiveServer,
     repo: Path,
@@ -940,11 +940,46 @@ def test_wake_hook_exits_0_past_the_deadline(
     start_idle(home, repo)
     hook.write_wake_token("cc-1")
     peer_send(server, "laptop/api", "hello")
-    monkeypatch.setattr(hook, "HOOK_DEADLINE", 0.3)
-    monkeypatch.setattr(hook, "peek_only", lambda *a, **k: time.sleep(3))
-    assert hook.main(["--wake"], io.StringIO(json.dumps(changed()))) == 0
+    monkeypatch.setattr(hook, "WAKE_DEADLINE", 0.3)
+    monkeypatch.setattr(hook, "peek_for_wake", lambda *a, **k: time.sleep(3))
+    assert hook.main(["--wake"], io.StringIO(json.dumps(changed()))) == 2
     captured = capsys.readouterr()
-    assert (captured.out, captured.err) == ("", "")
+    assert (captured.out, captured.err) == ("", hook.WAKE_BLIND_REASON + "\n")
+
+
+def test_late_peek_does_not_wake_twice(
+    home: Path,
+    server: LiveServer,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    start_idle(home, repo)
+    hook.write_wake_token("cc-1")
+    monkeypatch.setattr(hook, "WAKE_DEADLINE", 0.3)
+
+    def slow(*a: object, **k: object) -> dict[str, object]:
+        time.sleep(0.5)
+        return {"wakeable": 1}
+
+    monkeypatch.setattr(hook, "peek_for_wake", slow)
+    assert hook.main(["--wake"], io.StringIO(json.dumps(changed()))) == 2
+    time.sleep(0.7)  # the worker finishes after main has decided
+    assert capsys.readouterr().err == hook.WAKE_BLIND_REASON + "\n"
+
+
+def test_other_hooks_keep_the_short_deadline(
+    home: Path,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(hook, "HOOK_DEADLINE", 0.3)
+    monkeypatch.setitem(hook.HANDLERS, "FileChanged", lambda *a: time.sleep(5))
+    started = time.monotonic()
+    assert hook.main([], io.StringIO(json.dumps(changed()))) == 0
+    assert time.monotonic() - started < 2
+    assert capsys.readouterr().err == ""
 
 
 @pytest.mark.parametrize("name", ["CwdChanged", "FileChanged"])
