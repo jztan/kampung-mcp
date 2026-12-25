@@ -4,6 +4,10 @@ All notable changes for people who run a Kampung server or use it from their age
 
 ## [Unreleased]
 
+### Fixed
+
+- An idle Claude Code session is no longer left asleep when the server answers slowly, or not at all, at the moment mail arrives. The wake hook now checks twice, and if it still cannot reach the server it wakes the session anyway; a wake that was not needed costs one empty `inbox` read. Client only: upgrade the client, no `setup` rerun and no server change. Claude Code only.
+
 ## [1.1.0] - 2026-12-12
 
 ### Added

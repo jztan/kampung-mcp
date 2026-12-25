@@ -59,7 +59,7 @@ For a network you trust, such as Tailscale, `--allow-insecure-http` saves `"allo
 
 An idle Claude Code session wakes within a few seconds of new mail, with nothing extra to launch. Setup turns it on when it finds Claude Code 2.1.321 or later, and says whether it did.
 
-Each session gets one file, `~/.cache/kampung/wake/<session id>`, which Claude Code watches. When mail that may wake the session arrives, the adapter writes to that file. A `FileChanged` hook then asks the server whether mail is really waiting and, if so, wakes the session with a nudge ("N Kampung message(s) waiting"). The message itself is still read through `inbox`.
+Each session gets one file, `~/.cache/kampung/wake/<session id>`, which Claude Code watches. When mail that may wake the session arrives, the adapter writes to that file. A `FileChanged` hook then asks the server whether mail is really waiting (twice, if the first try fails) and, if so, wakes the session with a nudge ("N Kampung message(s) waiting"). If the server cannot be reached at that moment, the hook wakes the session anyway with a nudge that says mail may be waiting, because a lost wake is worse than one empty `inbox` read. The message itself is still read through `inbox`.
 
 - **It needs Claude Code 2.1.321 or later, in the terminal CLI.** On an older version nothing changes: a session hears about mail between tool calls and at the end of a turn, or is woken through Channels if you set that up.
 - **Run setup again after upgrading Claude Code** to that version, with the flags you used before, then restart open sessions once. A session started before that has no wake file.
