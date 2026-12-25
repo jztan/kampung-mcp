@@ -1,4 +1,5 @@
 import io
+import socket
 import subprocess
 import json
 import sys
@@ -863,6 +864,37 @@ def test_wake_hook_retry_without_mail_exits_0(home: Path, repo: Path) -> None:
     r = _wake_run(home, httpd)
     assert (r.returncode, r.stderr) == (0, "")
     assert hits == ["GET /v1/sessions/2/peek"] * 2
+
+
+def test_wake_hook_wakes_anyway_when_the_server_keeps_failing(
+    home: Path, repo: Path
+) -> None:
+    httpd, hits = scripted_server(200, fail_first=2)
+    r = _wake_run(home, httpd)
+    assert r.returncode == 2 and r.stderr.strip() == hook.WAKE_BLIND_REASON
+    assert hits == ["GET /v1/sessions/2/peek"] * 2
+    assert hook.read_token(hook.ack_path("cc-1")) is not None
+
+
+def test_wake_hook_wakes_anyway_when_the_server_is_down(home: Path, repo: Path) -> None:
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()  # nothing listens there now
+    write_config(home, f"http://127.0.0.1:{port}", "kmp_x")
+    hook.write_session_file("cc-1", {"session": "2", "agent": "claude-code"})
+    hook.ensure_wake_file("cc-1")
+    hook.write_wake_token("cc-1")
+    r = run_hook(home, changed(), "--wake")
+    assert r.returncode == 2 and r.stderr.strip() == hook.WAKE_BLIND_REASON
+
+
+def test_wake_hook_does_not_wake_for_an_ended_session(home: Path, repo: Path) -> None:
+    write_config(home, "http://127.0.0.1:9", "kmp_x")  # unreachable, never asked
+    hook.ensure_wake_file("cc-1")  # no session file: the session ended
+    hook.write_wake_token("cc-1")
+    r = run_hook(home, changed(), "--wake")
+    assert (r.returncode, r.stderr) == (0, "")
 
 
 def test_wake_deadline_leaves_room_under_the_hook_timeout() -> None:

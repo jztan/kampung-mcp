@@ -81,6 +81,11 @@ STOP_REASON = (
 )
 # Claude Code shows a Stop block to the user as "Stop hook error: <reason>".
 STOP_BLOCK_REASON = f"This is mail, not a failure. {STOP_REASON}"
+# The wake hook could not ask the server, so it does not know how many.
+WAKE_BLIND_REASON = (
+    "This is mail, not a failure. Kampung mail may be waiting. "
+    "Call the kampung inbox tool to read it."
+)
 LOG_MAX_BYTES = 1024 * 1024  # hooks.log rolls to hooks.log.1 at this size
 
 
@@ -1831,7 +1836,12 @@ def on_file_changed(event: Event, clock: _Clock) -> dict[str, object] | None:
     # Ack first: any failure from here on exits 0, so a change that was not
     # acked never also wakes, and the adapter's fallback cannot double it.
     write_ack(sid)
-    body = peek_for_wake(event, clock)
+    try:
+        body = peek_for_wake(event, clock)
+    except HookError:
+        # The adapter saw wakeable mail and the ack is written: a wake lost
+        # here is lost for good, while a spurious one costs an empty inbox.
+        raise Wake(WAKE_BLIND_REASON) from None
     wakeable = int(str(body.get("wakeable", 0))) if body else 0
     if wakeable > 0:
         raise Wake(STOP_BLOCK_REASON.format(n=wakeable))
