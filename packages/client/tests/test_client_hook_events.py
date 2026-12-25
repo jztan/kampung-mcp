@@ -897,6 +897,33 @@ def test_wake_hook_does_not_wake_for_an_ended_session(home: Path, repo: Path) ->
     assert (r.returncode, r.stderr) == (0, "")
 
 
+def test_wake_hook_wakes_anyway_on_a_truncated_reply(home: Path, repo: Path) -> None:
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+
+    def serve() -> None:
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
+            conn.close()  # the body ends 99 bytes early
+
+    threading.Thread(target=serve, daemon=True).start()
+    write_config(home, f"http://127.0.0.1:{srv.getsockname()[1]}", "kmp_x")
+    hook.write_session_file("cc-1", {"session": "2", "agent": "claude-code"})
+    hook.ensure_wake_file("cc-1")
+    hook.write_wake_token("cc-1")
+    try:
+        r = run_hook(home, changed(), "--wake")
+    finally:
+        srv.close()
+    assert r.returncode == 2 and r.stderr.strip() == hook.WAKE_BLIND_REASON
+
+
 def test_wake_deadline_leaves_room_under_the_hook_timeout() -> None:
     assert hook.WAKE_DEADLINE + 0.5 <= setup.HOOK_TIMEOUT
     assert hook.HOOK_DEADLINE == 4.0
@@ -945,6 +972,41 @@ def test_wake_hook_wakes_when_the_peek_outlasts_the_deadline(
     assert hook.main(["--wake"], io.StringIO(json.dumps(changed()))) == 2
     captured = capsys.readouterr()
     assert (captured.out, captured.err) == ("", hook.WAKE_BLIND_REASON + "\n")
+
+
+def test_wake_is_not_lost_when_the_worker_stalls_after_the_peek(
+    home: Path,
+    server: LiveServer,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    start_idle(home, repo)
+    hook.write_wake_token("cc-1")
+
+    class Stalls:
+        def format(self, **k: object) -> str:
+            time.sleep(3)
+            return "late"
+
+    monkeypatch.setattr(hook, "WAKE_DEADLINE", 0.3)
+    monkeypatch.setattr(hook, "peek_for_wake", lambda *a, **k: {"wakeable": 1})
+    monkeypatch.setattr(hook, "STOP_BLOCK_REASON", Stalls())
+    assert hook.main(["--wake"], io.StringIO(json.dumps(changed()))) == 2
+    assert capsys.readouterr().err == hook.WAKE_BLIND_REASON + "\n"
+
+
+def test_a_wake_marker_in_the_hook_input_is_ignored(
+    home: Path,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(hook, "HOOK_DEADLINE", 0.3)
+    monkeypatch.setitem(hook.HANDLERS, "FileChanged", lambda *a: time.sleep(3))
+    forged = {**changed(), "_kampung_wake_pending": hook.WAKE_BLIND_REASON}
+    assert hook.main([], io.StringIO(json.dumps(forged))) == 0
+    assert capsys.readouterr().err == ""
 
 
 def test_late_peek_does_not_wake_twice(

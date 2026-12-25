@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import importlib.metadata
 import ipaddress
 import json
@@ -40,6 +41,9 @@ HOOK_DEADLINE = 4.0
 # stays for interpreter startup under Claude Code's 5 s hook timeout.
 WAKE_DEADLINE = 4.3
 WAKE_PEEK_TRIES = 2  # peeks the wake hook makes before it gives up
+WAKE_PENDING = (
+    "_kampung_wake_pending"  # event key: the wake `main` owes at the deadline
+)
 NUDGE_INTERVAL = 30.0  # seconds between mid-turn peeks per session
 # A Codex turn mark with no hook activity for this long counts as idle: an
 # interrupted turn may never fire Stop.
@@ -764,7 +768,13 @@ def api(
         if e.code >= 500:
             raise HttpStatusError(f"{method} {path}: HTTP {e.code}", e.code) from e
         return e.code, _json(e.read())
-    except (urllib.error.URLError, OSError, TimeoutError) as e:
+    except (
+        urllib.error.URLError,
+        OSError,
+        TimeoutError,
+        http.client.HTTPException,
+    ) as e:
+        # HTTPException: a reply cut short or garbled on a flaky link.
         raise HookError(f"{method} {path}: {e}") from e
 
 
@@ -1836,19 +1846,20 @@ def on_file_changed(event: Event, clock: _Clock) -> dict[str, object] | None:
     # Ack first: a change that was not acked never also wakes, and the
     # adapter's fallback cannot double it.
     write_ack(sid)
-    # `main` reads this when the deadline passes with the peek unanswered.
-    event["_kampung_wake_blind"] = True
+    # What `main` wakes with if the deadline passes before this returns. It is
+    # never cleared on the way to a wake, so a worker that is a moment from
+    # raising Wake at the deadline still leaves it set.
+    event[WAKE_PENDING] = WAKE_BLIND_REASON
     try:
         body = peek_for_wake(event, clock)
     except HookError:
         # The adapter saw wakeable mail and the ack is written: a wake lost
         # here is lost for good, while a spurious one costs an empty inbox.
         raise Wake(WAKE_BLIND_REASON) from None
-    finally:
-        event["_kampung_wake_blind"] = False
     wakeable = int(str(body.get("wakeable", 0))) if body else 0
     if wakeable > 0:
         raise Wake(STOP_BLOCK_REASON.format(n=wakeable))
+    event[WAKE_PENDING] = None  # no mail: nothing to wake for
     return None
 
 
@@ -1941,6 +1952,7 @@ def main(argv: list[str] | None = None, stdin: TextIO | None = None) -> int:
         if handler is None:
             return 0
         event.pop("_kampung_output", None)  # only a handler may set it
+        event.pop(WAKE_PENDING, None)
         event["_kampung_agent"] = agent
         event["_kampung_idle_wake"] = args.idle_wake
         event["_kampung_wake"] = args.wake
@@ -1964,8 +1976,9 @@ def main(argv: list[str] | None = None, stdin: TextIO | None = None) -> int:
             # Decide once: the worker may still write to the event it holds,
             # so the turn check and the fallback print below read one copy.
             event = dict(event)
-            if event.get("_kampung_wake_blind") is True:
-                raise Wake(WAKE_BLIND_REASON)
+            owed = event.get(WAKE_PENDING)
+            if args.wake and isinstance(owed, str):
+                raise Wake(owed)
             if (
                 agent == "codex"
                 and name == "Stop"
