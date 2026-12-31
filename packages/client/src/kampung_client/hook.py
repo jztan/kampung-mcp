@@ -1112,7 +1112,9 @@ def on_session_start(event: Event, clock: _Clock) -> dict[str, object] | None:
 
 # A Codex thread another program runs as a job is not a window someone uses.
 # OpenAI's Codex plugin for Claude Code names itself as the thread's
-# originator, and the threads it runs its reviews in have no transcript.
+# originator and turns approvals off; its review threads have no transcript.
+# The originator alone is not enough: it stays when a person opens such a
+# thread with `codex resume`.
 JOB_ORIGINATOR = "Claude Code"
 JOB_META_BYTES = 1024 * 1024  # the first line holds the base instructions too
 
@@ -1125,6 +1127,8 @@ def is_codex_job(event: Event) -> bool:
     path = event["transcript_path"]
     if path is None:
         return True
+    if event.get("permission_mode") != "bypassPermissions":
+        return False
     try:
         with open(str(path), "rb") as f:
             meta = json.loads(f.readline(JOB_META_BYTES))
@@ -1146,6 +1150,14 @@ def mark_codex_job(sid: str) -> None:
     path = _job_path(sid)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.touch()
+
+
+def unmark_codex_job(event: Event) -> None:
+    """A person has opened what was a job's thread: it is a window now."""
+    try:
+        _job_path(str(event.get("session_id"))).unlink(missing_ok=True)
+    except OSError:
+        pass  # never fail a window's hook over this
 
 
 def codex_job(sid: str) -> bool:
@@ -1920,10 +1932,10 @@ def on_file_changed(event: Event, clock: _Clock) -> dict[str, object] | None:
 
 def on_session_end(event: Event, clock: _Clock) -> None:
     sid = str(event["session_id"])
-    if _agent(event) == "codex" and codex_job(sid):
+    job = _agent(event) == "codex" and codex_job(sid)
+    if job and read_session_file(sid) is None:
         _job_path(sid).unlink(missing_ok=True)
-        if read_session_file(sid) is None:
-            return  # it never called a Kampung tool: nothing to end
+        return  # it never called a Kampung tool: nothing to end
     _nudge_path(event).unlink(missing_ok=True)
     end_turn(sid)
     delete_wake_files(sid)
@@ -1932,7 +1944,12 @@ def on_session_end(event: Event, clock: _Clock) -> None:
     # Local cleanup first: if the HTTP call outlives the deadline, the file
     # must not be left behind for an ended session.
     delete_session_file(sid)
-    api("POST", f"/v1/sessions/{data['session']}/end", None, clock.timeout())
+    path = f"/v1/sessions/{data['session']}/end"
+    status, _ = api("POST", path, None, clock.timeout())
+    # Last: a job whose session did not end must not become wakeable. The
+    # sweep removes a marker left behind.
+    if job and status < 500:
+        _job_path(sid).unlink(missing_ok=True)
 
 
 HANDLERS: dict[str, Callable[[Event, _Clock], dict[str, object] | None]] = {
@@ -2025,9 +2042,11 @@ def main(argv: list[str] | None = None, stdin: TextIO | None = None) -> int:
             # not pick up the copy made below.
             try:
                 # SessionEnd still runs: it ends a session the adapter made.
-                if name != "SessionEnd" and is_codex_job(event):
-                    mark_codex_job(str(event["session_id"]))
-                    return
+                if name != "SessionEnd" and agent == "codex":
+                    if is_codex_job(event):
+                        mark_codex_job(str(event["session_id"]))
+                        return
+                    unmark_codex_job(event)
                 result.append(handler(event, clock))
             except BaseException as e:  # noqa: BLE001 - reported below
                 errors.append(e)

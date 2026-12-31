@@ -9,12 +9,21 @@ from pathlib import Path
 
 import pytest
 
-from client_testlib import LiveServer, RawMCP, db_query, git_repo, peer_send, run_hook
+from client_testlib import (
+    LiveServer,
+    RawMCP,
+    db_query,
+    git_repo,
+    peer_send,
+    run_hook,
+    write_config,
+)
 from kampung_client import hook
 from kampung_client.adapter import SessionResolver
 from test_client_codex_wake import call_inbox, calls, codex_start, fake_codex
 
 MISSING = object()
+BACKGROUND = "SELECT background FROM sessions WHERE agent_session_id = 'job-1'"
 
 
 def transcript(tmp_path: Path, originator: str) -> str:
@@ -35,6 +44,8 @@ def fire(
     }
     if path is not MISSING:
         event["transcript_path"] = path
+    # The plugin runs its threads with approvals off.
+    event.setdefault("permission_mode", "bypassPermissions")
     return run_hook(home, event, "--agent", agent)
 
 
@@ -130,9 +141,22 @@ def test_old_job_markers_are_swept(home: Path) -> None:
     assert hook.codex_job("new") and not hook.codex_job("old")
 
 
-# A job that calls a Kampung tool by itself ------------------------------
+def test_a_job_thread_a_person_resumes_is_a_window_again(
+    home: Path, server: LiveServer, repo: Path, tmp_path: Path
+) -> None:
+    # `codex resume`, which the plugin suggests for a job or a transferred
+    # conversation: the transcript still names the plugin.
+    path = transcript(tmp_path, "Claude Code")
+    fire(home, repo, "SessionStart", path)
+    SessionResolver("codex", str(repo), wait=0).bind("job-1")
+    assert db_query(server, BACKGROUND) == [(1,)]
+    r = fire(home, repo, "SessionStart", path, permission_mode="default")
+    assert hook.CODEX_START_CONTEXT in r.stdout
+    assert not hook.codex_job("job-1")
+    assert db_query(server, BACKGROUND) == [(0,)]
 
-BACKGROUND = "SELECT background FROM sessions WHERE agent_session_id = 'job-1'"
+
+# A job that calls a Kampung tool by itself ------------------------------
 
 
 def test_a_job_that_reads_its_inbox_leaves_the_windows_mail(
@@ -201,3 +225,37 @@ def test_session_end_of_an_unregistered_job_logs_no_error(
     fire(home, repo, "SessionEnd", None)
     assert not hook.codex_job("job-1")
     assert not (hook.cache_dir() / "hooks.log").exists()
+
+
+def test_a_window_marked_by_mistake_loses_the_marker(
+    home: Path, server: LiveServer, repo: Path, tmp_path: Path
+) -> None:
+    path = transcript(tmp_path, "codex-tui")
+    fire(home, repo, "SessionStart", path)
+    fire(home, repo, "UserPromptSubmit", None, prompt="odd")
+    assert hook.codex_job("job-1")
+    fire(home, repo, "UserPromptSubmit", path, prompt="typed")
+    assert not hook.codex_job("job-1")
+
+
+def test_a_window_that_becomes_a_job_moves_to_the_background(
+    home: Path, server: LiveServer
+) -> None:
+    # The plugin continues (`--resume`) a thread a person had opened.
+    resolver = SessionResolver("codex", "/w/api", wait=0)
+    resolver.bind("job-1")
+    assert db_query(server, BACKGROUND) == [(0,)]
+    hook.mark_codex_job("job-1")
+    resolver.bind("job-1")
+    assert db_query(server, BACKGROUND) == [(1,)]
+
+
+def test_the_marker_stays_when_the_end_call_fails(
+    home: Path, server: LiveServer, repo: Path
+) -> None:
+    # The session is still live on the server, so it must not become wakeable.
+    fire(home, repo, "SessionStart", None)
+    SessionResolver("codex", str(repo), wait=0).bind("job-1")
+    write_config(home, "http://127.0.0.1:9", "kmp_x")
+    fire(home, repo, "SessionEnd", None)
+    assert hook.codex_job("job-1")

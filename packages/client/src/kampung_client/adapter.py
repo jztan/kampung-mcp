@@ -330,7 +330,14 @@ class SessionResolver:
                 return self._data
             self.bound = agent_session_id
             found = hook.read_session_file(agent_session_id)
-            if found is None or found.get("hooks") is not True:
+            # A window's thread the plugin continues as a job registers again,
+            # in the background.
+            became_job = (
+                found is not None
+                and not found.get("background")
+                and hook.codex_job(agent_session_id)
+            )
+            if found is None or found.get("hooks") is not True or became_job:
                 found = hook.register(
                     self.agent,
                     self.cwd,
