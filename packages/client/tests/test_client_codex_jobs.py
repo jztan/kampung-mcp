@@ -162,6 +162,47 @@ def test_a_job_thread_a_person_resumes_is_a_window_again(
     assert db_query(server, BACKGROUND) == [(0,)]
 
 
+def exec_events(
+    home: Path, repo: Path, path: str, source: str
+) -> list["subprocess.CompletedProcess[str]"]:
+    first = fire(home, repo, "SessionStart", path, companion="", source=source)
+    return [first] + [
+        fire(home, repo, name, path, companion="", prompt="say hi", tool_name="Bash")
+        for name in ("UserPromptSubmit", "PostToolUse", "Stop")
+    ]
+
+
+def test_hooks_do_nothing_for_codex_exec(
+    home: Path, server: LiveServer, repo: Path, tmp_path: Path
+) -> None:
+    codex_start(home, repo, "win")
+    peer_send(server, "laptop/api", "for the window")
+    path = transcript(tmp_path, "codex_exec")
+    for r in exec_events(home, repo, path, "startup"):
+        assert (r.returncode, r.stdout, r.stderr) == (0, "", "")
+    assert hook.codex_job("job-1")
+    assert db_query(server, BACKGROUND) == []
+
+
+def test_an_exec_thread_a_person_resumes_is_a_window(
+    home: Path, server: LiveServer, repo: Path, tmp_path: Path
+) -> None:
+    path = transcript(tmp_path, "codex_exec")
+    fire(home, repo, "SessionStart", path, companion="", source="startup")
+    exec_events(home, repo, path, "resume")
+    assert not hook.codex_job("job-1")
+    typed = "SELECT background, typed_at IS NOT NULL FROM sessions"
+    assert db_query(server, typed) == [(0, 1)]
+
+
+def test_an_exec_thread_with_no_known_start_is_a_window(
+    home: Path, server: LiveServer, repo: Path, tmp_path: Path
+) -> None:
+    path = transcript(tmp_path, "codex_exec")
+    fire(home, repo, "UserPromptSubmit", path, companion="", prompt="say hi")
+    assert db_query(server, BACKGROUND) == [(0,)]
+
+
 # A job that calls a Kampung tool by itself ------------------------------
 
 

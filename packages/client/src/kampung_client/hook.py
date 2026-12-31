@@ -1115,8 +1115,11 @@ def on_session_start(event: Event, clock: _Clock) -> dict[str, object] | None:
 # originator; its review threads have no transcript. The originator alone is
 # not enough: it stays when a person opens such a thread with `codex resume`
 # (or a fork of it). Only the plugin's own processes have its variable.
+# `codex exec` names itself too, and starts its own thread; anyone who opens
+# that thread later resumes it.
 JOB_ORIGINATOR = "Claude Code"
 JOB_ENV = "CODEX_COMPANION_SESSION_ID"
+EXEC_ORIGINATOR = "codex_exec"
 JOB_META_BYTES = 1024 * 1024  # the first line holds the base instructions too
 
 
@@ -1128,14 +1131,19 @@ def is_codex_job(event: Event) -> bool:
     path = event["transcript_path"]
     if path is None:
         return True
-    if not os.environ.get(JOB_ENV):
-        return False
     try:
         with open(str(path), "rb") as f:
             meta = json.loads(f.readline(JOB_META_BYTES))
-        return bool(meta["payload"]["originator"] == JOB_ORIGINATOR)
+        originator = meta["payload"]["originator"]
     except (OSError, ValueError, KeyError, TypeError):
         return False
+    if originator == JOB_ORIGINATOR:
+        return bool(os.environ.get(JOB_ENV))
+    if originator == EXEC_ORIGINATOR:
+        if event.get("hook_event_name") == "SessionStart":
+            return event.get("source") == "startup"
+        return codex_job(str(event.get("session_id")))  # as its start said
+    return False
 
 
 def codex_jobs_dir() -> Path:
