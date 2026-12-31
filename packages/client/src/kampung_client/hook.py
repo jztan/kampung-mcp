@@ -706,6 +706,7 @@ def sweep_stale_files() -> int:
             delete_wake_files(path.stem)
             removed += 1
     _sweep_orphan_wake_files(now)
+    _sweep_codex_jobs(now)
     return removed
 
 
@@ -1104,6 +1105,57 @@ def on_session_start(event: Event, clock: _Clock) -> dict[str, object] | None:
             "additionalContext": CODEX_START_CONTEXT,
         }
     }
+
+
+# A Codex thread another program runs as a job is not a window someone uses.
+# OpenAI's Codex plugin for Claude Code names itself as the thread's
+# originator, and the threads it runs its reviews in have no transcript.
+JOB_ORIGINATOR = "Claude Code"
+JOB_META_BYTES = 1024 * 1024  # the first line holds the base instructions too
+
+
+def is_codex_job(event: Event) -> bool:
+    """Whether this Codex thread is a job, not a window. When unsure (no
+    transcript_path, a file that is missing or reads oddly), it is a window."""
+    if _agent(event) != "codex" or "transcript_path" not in event:
+        return False
+    path = event["transcript_path"]
+    if path is None:
+        return True
+    try:
+        with open(str(path), "rb") as f:
+            meta = json.loads(f.readline(JOB_META_BYTES))
+        return bool(meta["payload"]["originator"] == JOB_ORIGINATOR)
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+
+
+def codex_jobs_dir() -> Path:
+    return cache_dir() / "codex-jobs"
+
+
+def _job_path(sid: str) -> Path:
+    return codex_jobs_dir() / _wake_name(sid)
+
+
+def mark_codex_job(sid: str) -> None:
+    """Tell the adapter, which sees only the thread's id, that it is a job."""
+    path = _job_path(sid)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch()
+
+
+def codex_job(sid: str) -> bool:
+    return _job_path(sid).is_file()
+
+
+def _sweep_codex_jobs(now: float) -> None:
+    try:
+        for path in codex_jobs_dir().iterdir():
+            if now - path.stat().st_mtime > SESSION_FILE_MAX_AGE:
+                path.unlink(missing_ok=True)
+    except OSError:
+        return  # no folder: no job ran here
 
 
 def _turn_path(sid: str) -> Path:
@@ -1965,6 +2017,10 @@ def main(argv: list[str] | None = None, stdin: TextIO | None = None) -> int:
             # Its own argument: a thread that starts after the deadline must
             # not pick up the copy made below.
             try:
+                # SessionEnd still runs: it ends a session the adapter made.
+                if name != "SessionEnd" and is_codex_job(event):
+                    mark_codex_job(str(event["session_id"]))
+                    return
                 result.append(handler(event, clock))
             except BaseException as e:  # noqa: BLE001 - reported below
                 errors.append(e)
