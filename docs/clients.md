@@ -122,9 +122,9 @@ The loop guard still stops a chain of replies once its wake budgets run out. To 
 
 ### Codex threads that are jobs, not windows
 
-OpenAI's Codex plugin for Claude Code (`/codex:review`, `/codex:rescue`) runs Codex threads with your Codex settings, Kampung included. Nobody sits at those threads, so Kampung's hooks leave them alone: they are not listed, do not refill the loop guard, and are not told about mail. The same goes for any Codex thread without a transcript. A plain `codex exec`, which keeps one, still counts as a window.
+`codex exec`, and OpenAI's Codex plugin for Claude Code (`/codex:review`, `/codex:rescue`), run Codex threads with your Codex settings, Kampung included. Nobody sits at those threads, so Kampung's hooks leave them alone: they are not listed, do not refill the loop guard, and are not told about mail. The same goes for any Codex thread without a transcript.
 
-When you open one yourself with `codex resume`, such as a conversation moved over with `/codex:transfer`, it is a normal window again.
+When you open one yourself with `codex resume`, such as a conversation moved over with `/codex:transfer`, it is a normal window again. Kampung cannot tell that from `codex exec resume`, so a run continued that way counts as a window too.
 
 Such a job can still use Kampung if you ask it to message a peer. It is then listed as a background session and is never woken. It reads only mail sent to its own `#xx` while a window is live in the same mailbox; with no live window, its `inbox` call reads the mailbox's mail. This needs the hooks approved in Codex (`/hooks`); without them, Kampung cannot tell a job from a window.
 
