@@ -9,8 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from client_testlib import LiveServer, db_query, git_repo, peer_send, run_hook
+from client_testlib import LiveServer, RawMCP, db_query, git_repo, peer_send, run_hook
 from kampung_client import hook
+from kampung_client.adapter import SessionResolver
+from test_client_codex_wake import call_inbox, calls, codex_start, fake_codex
 
 MISSING = object()
 
@@ -126,3 +128,76 @@ def test_old_job_markers_are_swept(home: Path) -> None:
     os.utime(hook.codex_jobs_dir() / "old", (then, then))
     hook.sweep_stale_files()
     assert hook.codex_job("new") and not hook.codex_job("old")
+
+
+# A job that calls a Kampung tool by itself ------------------------------
+
+BACKGROUND = "SELECT background FROM sessions WHERE agent_session_id = 'job-1'"
+
+
+def test_a_job_that_reads_its_inbox_leaves_the_windows_mail(
+    home: Path, server: LiveServer, repo: Path
+) -> None:
+    codex_start(home, repo, "win")
+    fire(home, repo, "SessionStart", None)
+    peer_send(server, "laptop/api", "for the window")
+    mcp = RawMCP(home, repo, agent="codex")
+    try:
+        mcp.initialize()
+        assert "for the window" not in json.dumps(call_inbox(mcp, "job-1", "a"))
+        assert db_query(server, BACKGROUND) == [(1,)]
+        assert "for the window" in json.dumps(call_inbox(mcp, "win", "b"))
+    finally:
+        mcp.close()
+
+
+def test_a_job_is_never_woken(
+    home: Path, server: LiveServer, repo: Path, tmp_path: Path
+) -> None:
+    codex, log = fake_codex(tmp_path)
+    fire(home, repo, "SessionStart", None)
+    mcp = RawMCP(home, repo, "--codex-bin", str(codex), agent="codex")
+    try:
+        mcp.initialize()
+        call_inbox(mcp, "job-1")
+        data = hook.read_session_file("job-1")
+        assert data is not None
+        peer_send(server, f"laptop/api#{data['suffix']}", "late mail")
+        time.sleep(6)  # a window is woken within 2 s
+        assert calls(log) == []
+    finally:
+        mcp.close()
+
+
+def test_a_revived_job_stays_in_the_background(home: Path, server: LiveServer) -> None:
+    hook.mark_codex_job("job-1")
+    resolver = SessionResolver("codex", "/w/api", wait=0)
+    resolver.bind("job-1")
+    resolver.refresh()
+    assert db_query(server, BACKGROUND) == [(1,)]
+
+
+def test_an_unmarked_thread_is_a_foreground_session(
+    home: Path, server: LiveServer
+) -> None:
+    SessionResolver("codex", "/w/api", wait=0).bind("job-1")
+    assert db_query(server, BACKGROUND) == [(0,)]
+
+
+def test_session_end_ends_a_jobs_session_and_its_marker(
+    home: Path, server: LiveServer, repo: Path
+) -> None:
+    fire(home, repo, "SessionStart", None)
+    SessionResolver("codex", str(repo), wait=0).bind("job-1")
+    fire(home, repo, "SessionEnd", None)
+    assert db_query(server, "SELECT ended_at IS NOT NULL FROM sessions") == [(1,)]
+    assert not hook.codex_job("job-1")
+
+
+def test_session_end_of_an_unregistered_job_logs_no_error(
+    home: Path, server: LiveServer, repo: Path
+) -> None:
+    fire(home, repo, "SessionStart", None)
+    fire(home, repo, "SessionEnd", None)
+    assert not hook.codex_job("job-1")
+    assert not (hook.cache_dir() / "hooks.log").exists()

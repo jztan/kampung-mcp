@@ -787,11 +787,14 @@ def _json(raw: bytes) -> dict[str, object]:
     return data if isinstance(data, dict) else {}
 
 
-def in_background(agent: str) -> bool:
-    """Whether this runs in a Claude Code background session (claude --bg,
+def in_background(agent: str, agent_session_id: object = None) -> bool:
+    """Whether nobody watches this session: a Codex job (see is_codex_job),
+    or a Claude Code background session (claude --bg,
     /background, a background agent). Claude Code sets CLAUDE_JOB_DIR only
     there; such a session cannot get Channels push. Only Claude Code counts:
     a codex started from that session's shell inherits the variable."""
+    if agent == "codex":
+        return isinstance(agent_session_id, str) and codex_job(agent_session_id)
     return agent == "claude-code" and bool(os.environ.get("CLAUDE_JOB_DIR"))
 
 
@@ -823,7 +826,7 @@ def register(
     }
     if agent_session_id is not None:
         body["agent_session_id"] = agent_session_id
-    background = in_background(agent)
+    background = in_background(agent, agent_session_id)
     if background:
         # Sent only when set: a server before 0.4 ignores it either way.
         body["background"] = True
@@ -1917,6 +1920,10 @@ def on_file_changed(event: Event, clock: _Clock) -> dict[str, object] | None:
 
 def on_session_end(event: Event, clock: _Clock) -> None:
     sid = str(event["session_id"])
+    if _agent(event) == "codex" and codex_job(sid):
+        _job_path(sid).unlink(missing_ok=True)
+        if read_session_file(sid) is None:
+            return  # it never called a Kampung tool: nothing to end
     _nudge_path(event).unlink(missing_ok=True)
     end_turn(sid)
     delete_wake_files(sid)
