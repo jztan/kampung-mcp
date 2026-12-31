@@ -296,7 +296,11 @@ class SessionResolver:
                 "repo": hook.repo_name(cwd),
                 "hooks": True,
                 "agent_session_id": agent_session_id,
-                **({"background": True} if hook.in_background(self.agent) else {}),
+                **(
+                    {"background": True}
+                    if hook.in_background(self.agent, agent_session_id)
+                    else {}
+                ),
                 **(
                     {"idle_wake": True}
                     if hook.idle_wake_on(self.agent, agent_session_id)
@@ -326,7 +330,14 @@ class SessionResolver:
                 return self._data
             self.bound = agent_session_id
             found = hook.read_session_file(agent_session_id)
-            if found is None or found.get("hooks") is not True:
+            # A window's thread the plugin continues as a job registers again,
+            # in the background.
+            became_job = (
+                found is not None
+                and not found.get("background")
+                and hook.codex_job(agent_session_id)
+            )
+            if found is None or found.get("hooks") is not True or became_job:
                 found = hook.register(
                     self.agent,
                     self.cwd,
@@ -1161,6 +1172,8 @@ class CodexWaker:
             try:
                 found = await asyncio.to_thread(self.resolver.target)
                 thread = self.resolver.bound
+                if thread is not None and hook.codex_job(thread):
+                    found = None  # a job, not a window: nobody is there to wake
                 if found is not None and thread is not None:
                     if found.get("session") != watching:
                         watching, notified = found.get("session"), None
