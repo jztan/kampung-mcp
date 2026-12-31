@@ -104,10 +104,16 @@ def write_config(home: Path, server: str, key: str) -> None:
     (d / "config.json").write_text(json.dumps({"server": server, "key": key}))
 
 
-def scripted_server(peek_status: int) -> tuple[ThreadingHTTPServer, list[str]]:
+def scripted_server(
+    peek_status: int,
+    fail_first: int = 0,
+    then: dict[str, object] | None = None,
+) -> tuple[ThreadingHTTPServer, list[str]]:
     """Answers every peek with `peek_status` and every register with a session;
-    records each request as "METHOD path"."""
+    records each request as "METHOD path". With `fail_first`, the first that
+    many peeks answer 500 and the rest answer 200 with `then`."""
     hits: list[str] = []
+    peeks = [0]
 
     class Handler(BaseHTTPRequestHandler):
         def _reply(self, status: int, body: dict[str, object]) -> None:
@@ -120,6 +126,13 @@ def scripted_server(peek_status: int) -> tuple[ThreadingHTTPServer, list[str]]:
             self.wfile.write(data)
 
         def do_GET(self) -> None:
+            peeks[0] += 1
+            if fail_first:
+                if peeks[0] <= fail_first:
+                    self._reply(500, {"error": "scripted", "hint": ""})
+                else:
+                    self._reply(200, then or {})
+                return
             self._reply(peek_status, {"error": "scripted", "hint": ""})
 
         def do_POST(self) -> None:
@@ -152,6 +165,7 @@ _PATIENT_HOOK = (
     "hook = sys.modules['kampung_hook'] = importlib.util.module_from_spec(spec)\n"
     "spec.loader.exec_module(hook)\n"
     "hook.HTTP_TIMEOUT, hook.HOOK_DEADLINE = 10.0, 15.0\n"
+    "hook.WAKE_DEADLINE = 15.0\n"
     "del sys.argv[1]\n"
     "sys.exit(hook.main())\n"
 )

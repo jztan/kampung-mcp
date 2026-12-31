@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import importlib.metadata
 import ipaddress
 import json
@@ -36,6 +37,13 @@ _NAME_BAD = re.compile(r"[^A-Za-z0-9._-]")
 
 HTTP_TIMEOUT = 2.0
 HOOK_DEADLINE = 4.0
+# The wake hook is async, so nobody waits on it: it may take longer. 0.7 s
+# stays for interpreter startup under Claude Code's 5 s hook timeout.
+WAKE_DEADLINE = 4.3
+WAKE_PEEK_TRIES = 2  # peeks the wake hook makes before it gives up
+WAKE_PENDING = (
+    "_kampung_wake_pending"  # event key: the wake `main` owes at the deadline
+)
 NUDGE_INTERVAL = 30.0  # seconds between mid-turn peeks per session
 # A Codex turn mark with no hook activity for this long counts as idle: an
 # interrupted turn may never fire Stop.
@@ -77,6 +85,11 @@ STOP_REASON = (
 )
 # Claude Code shows a Stop block to the user as "Stop hook error: <reason>".
 STOP_BLOCK_REASON = f"This is mail, not a failure. {STOP_REASON}"
+# The wake hook could not ask the server, so it does not know how many.
+WAKE_BLIND_REASON = (
+    "This is mail, not a failure. Kampung mail may be waiting. "
+    "Call the kampung inbox tool to read it."
+)
 LOG_MAX_BYTES = 1024 * 1024  # hooks.log rolls to hooks.log.1 at this size
 
 
@@ -755,7 +768,13 @@ def api(
         if e.code >= 500:
             raise HttpStatusError(f"{method} {path}: HTTP {e.code}", e.code) from e
         return e.code, _json(e.read())
-    except (urllib.error.URLError, OSError, TimeoutError) as e:
+    except (
+        urllib.error.URLError,
+        OSError,
+        TimeoutError,
+        http.client.HTTPException,
+    ) as e:
+        # HTTPException: a reply cut short or garbled on a flaky link.
         raise HookError(f"{method} {path}: {e}") from e
 
 
@@ -1785,6 +1804,20 @@ def peek_only(event: Event, clock: _Clock) -> dict[str, object] | None:
     return body if status == 200 else None
 
 
+def peek_for_wake(event: Event, clock: _Clock) -> dict[str, object] | None:
+    """peek_only, tried again after a network error or a 5xx answer, up to
+    WAKE_PEEK_TRIES times; the last such error is raised. None (no session file,
+    or the server refused) is never retried."""
+    error: HookError | None = None
+    for _ in range(WAKE_PEEK_TRIES):
+        try:
+            return peek_only(event, clock)
+        except HookError as e:
+            error = e
+    assert error is not None
+    raise error
+
+
 def on_cwd_changed(event: Event, clock: _Clock) -> dict[str, object] | None:
     # Claude Code drops the watch when the working directory changes.
     return watch_output(event, "CwdChanged")
@@ -1810,13 +1843,23 @@ def on_file_changed(event: Event, clock: _Clock) -> dict[str, object] | None:
         return None
     if not idle_wake_on(_agent(event), sid) or not _same_file(changed, wake_path(sid)):
         return None
-    # Ack first: any failure from here on exits 0, so a change that was not
-    # acked never also wakes, and the adapter's fallback cannot double it.
+    # Ack first: a change that was not acked never also wakes, and the
+    # adapter's fallback cannot double it.
     write_ack(sid)
-    body = peek_only(event, clock)
+    # What `main` wakes with if the deadline passes before this returns. It is
+    # never cleared on the way to a wake, so a worker that is a moment from
+    # raising Wake at the deadline still leaves it set.
+    event[WAKE_PENDING] = WAKE_BLIND_REASON
+    try:
+        body = peek_for_wake(event, clock)
+    except HookError:
+        # The adapter saw wakeable mail and the ack is written: a wake lost
+        # here is lost for good, while a spurious one costs an empty inbox.
+        raise Wake(WAKE_BLIND_REASON) from None
     wakeable = int(str(body.get("wakeable", 0))) if body else 0
     if wakeable > 0:
         raise Wake(STOP_BLOCK_REASON.format(n=wakeable))
+    event[WAKE_PENDING] = None  # no mail: nothing to wake for
     return None
 
 
@@ -1903,10 +1946,13 @@ def main(argv: list[str] | None = None, stdin: TextIO | None = None) -> int:
         if not isinstance(event, dict):
             raise HookError("hook input is not a JSON object")
         name = str(event.get("hook_event_name", "unknown"))
+        if args.wake and name == "FileChanged":
+            deadline = WAKE_DEADLINE
         handler = HANDLERS.get(name)
         if handler is None:
             return 0
         event.pop("_kampung_output", None)  # only a handler may set it
+        event.pop(WAKE_PENDING, None)
         event["_kampung_agent"] = agent
         event["_kampung_idle_wake"] = args.idle_wake
         event["_kampung_wake"] = args.wake
@@ -1930,6 +1976,9 @@ def main(argv: list[str] | None = None, stdin: TextIO | None = None) -> int:
             # Decide once: the worker may still write to the event it holds,
             # so the turn check and the fallback print below read one copy.
             event = dict(event)
+            owed = event.get(WAKE_PENDING)
+            if args.wake and isinstance(owed, str):
+                raise Wake(owed)
             if (
                 agent == "codex"
                 and name == "Stop"
