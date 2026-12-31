@@ -34,7 +34,13 @@ def transcript(tmp_path: Path, originator: str) -> str:
 
 
 def fire(
-    home: Path, repo: Path, name: str, path: object, agent: str = "codex", **extra: str
+    home: Path,
+    repo: Path,
+    name: str,
+    path: object,
+    agent: str = "codex",
+    companion: str = "claude-1",
+    **extra: str,
 ) -> "subprocess.CompletedProcess[str]":
     event: dict[str, object] = {
         "hook_event_name": name,
@@ -44,9 +50,8 @@ def fire(
     }
     if path is not MISSING:
         event["transcript_path"] = path
-    # The plugin runs its threads with approvals off.
-    event.setdefault("permission_mode", "bypassPermissions")
-    return run_hook(home, event, "--agent", agent)
+    env = {"CODEX_COMPANION_SESSION_ID": companion}
+    return run_hook(home, event, "--agent", agent, env=env)
 
 
 @pytest.fixture
@@ -145,12 +150,13 @@ def test_a_job_thread_a_person_resumes_is_a_window_again(
     home: Path, server: LiveServer, repo: Path, tmp_path: Path
 ) -> None:
     # `codex resume`, which the plugin suggests for a job or a transferred
-    # conversation: the transcript still names the plugin.
+    # conversation: the transcript still names the plugin, and a job's thread
+    # keeps the plugin's approval setting.
     path = transcript(tmp_path, "Claude Code")
     fire(home, repo, "SessionStart", path)
     SessionResolver("codex", str(repo), wait=0).bind("job-1")
     assert db_query(server, BACKGROUND) == [(1,)]
-    r = fire(home, repo, "SessionStart", path, permission_mode="default")
+    r = fire(home, repo, "SessionStart", path, companion="", source="resume")
     assert hook.CODEX_START_CONTEXT in r.stdout
     assert not hook.codex_job("job-1")
     assert db_query(server, BACKGROUND) == [(0,)]

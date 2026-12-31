@@ -1112,10 +1112,11 @@ def on_session_start(event: Event, clock: _Clock) -> dict[str, object] | None:
 
 # A Codex thread another program runs as a job is not a window someone uses.
 # OpenAI's Codex plugin for Claude Code names itself as the thread's
-# originator and turns approvals off; its review threads have no transcript.
-# The originator alone is not enough: it stays when a person opens such a
-# thread with `codex resume`.
+# originator; its review threads have no transcript. The originator alone is
+# not enough: it stays when a person opens such a thread with `codex resume`
+# (or a fork of it). Only the plugin's own processes have its variable.
 JOB_ORIGINATOR = "Claude Code"
+JOB_ENV = "CODEX_COMPANION_SESSION_ID"
 JOB_META_BYTES = 1024 * 1024  # the first line holds the base instructions too
 
 
@@ -1127,7 +1128,7 @@ def is_codex_job(event: Event) -> bool:
     path = event["transcript_path"]
     if path is None:
         return True
-    if event.get("permission_mode") != "bypassPermissions":
+    if not os.environ.get(JOB_ENV):
         return False
     try:
         with open(str(path), "rb") as f:
