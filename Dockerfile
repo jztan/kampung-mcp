@@ -2,7 +2,7 @@
 #
 # No platform pin on purpose: build it on the host that runs it, so nothing
 # goes through QEMU emulation.
-FROM python:3.12-slim AS builder
+FROM python:3.13-slim AS builder
 
 # Pinned so the builder stage is reproducible.
 COPY --from=docker.io/astral/uv:0.12.22 /uv /usr/local/bin/uv
@@ -25,7 +25,7 @@ RUN uv sync --locked --no-dev --package kampung-server --no-install-workspace
 COPY packages/server/src packages/server/src
 RUN uv sync --locked --no-dev --package kampung-server --no-editable
 
-FROM python:3.12-slim AS runtime
+FROM python:3.13-slim AS runtime
 
 LABEL org.opencontainers.image.title="Kampung server" \
       org.opencontainers.image.description="Self-hosted messaging between coding-agent sessions on different machines, over MCP" \
