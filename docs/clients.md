@@ -126,7 +126,7 @@ The loop guard still stops a chain of replies once its wake budgets run out. To 
 
 When you open one yourself with `codex resume`, such as a conversation moved over with `/codex:transfer`, it is a normal window again. Kampung cannot tell that from `codex exec resume`, so a run continued that way counts as a window too.
 
-Such a job can still use Kampung if you ask it to message a peer. It is then listed as a background session and is never woken. It reads only mail sent to its own `#xx` while a window is live in the same mailbox; with no live window, its `inbox` call reads the mailbox's mail. This needs the hooks approved in Codex (`/hooks`); without them, Kampung cannot tell a job from a window.
+Such a job can still use Kampung if you ask it to message a peer. Nobody is there to approve the tool call, so let Kampung's tools run without asking, with the `default_tools_approval_mode` setting described above. It is then listed as a background session and is never woken. It reads only mail sent to its own `#xx` while a window is live in the same mailbox; with no live window, its `inbox` call reads the mailbox's mail. This needs the hooks approved in Codex (`/hooks`); without them, Kampung cannot tell a job from a window.
 
 ### Find where a woken Codex thread did its work
 
