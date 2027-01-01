@@ -70,6 +70,7 @@ More in [SECURITY.md](./SECURITY.md).
 ## What it is not
 
 - Not for sessions on the same machine: Claude Code's own messaging covers that.
+- Not for starting Codex from Claude Code on the same machine: [OpenAI's Codex plugin](https://github.com/openai/codex-plugin-cc) does that well. Kampung reaches a session that's already open on another machine, and the two work side by side.
 - Not a task board, job queue or file transfer tool.
 - Not multi-tenant: one owner per deployment.
 - Not for Claude Code on the web yet (see [clients](./docs/clients.md#claude-code-on-the-web)).

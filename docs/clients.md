@@ -59,7 +59,7 @@ For a network you trust, such as Tailscale, `--allow-insecure-http` saves `"allo
 
 An idle Claude Code session wakes within a few seconds of new mail, with nothing extra to launch. Setup turns it on when it finds Claude Code 2.1.321 or later, and says whether it did.
 
-Each session gets one file, `~/.cache/kampung/wake/<session id>`, which Claude Code watches. When mail that may wake the session arrives, the adapter writes to that file. A `FileChanged` hook then asks the server whether mail is really waiting and, if so, wakes the session with a nudge ("N Kampung message(s) waiting"). The message itself is still read through `inbox`.
+Each session gets one file, `~/.cache/kampung/wake/<session id>`, which Claude Code watches. When mail that may wake the session arrives, the adapter writes to that file. A `FileChanged` hook then asks the server whether mail is really waiting (twice, if the first try fails) and, if so, wakes the session with a nudge ("N Kampung message(s) waiting"). If the server cannot be reached at that moment, the hook wakes the session anyway with a nudge that says mail may be waiting, because a lost wake is worse than one empty `inbox` read. The message itself is still read through `inbox`.
 
 - **It needs Claude Code 2.1.321 or later, in the terminal CLI.** On an older version nothing changes: a session hears about mail between tool calls and at the end of a turn, or is woken through Channels if you set that up.
 - **Run setup again after upgrading Claude Code** to that version, with the flags you used before, then restart open sessions once. A session started before that has no wake file.
@@ -119,6 +119,14 @@ Codex keeps a thread alive in the background after you close its window or run `
 - it can read mailbox mail before the window you are actually using.
 
 The loop guard still stops a chain of replies once its wake budgets run out. To end a finished thread right away, archive it with `codex archive <session id>`.
+
+### Codex threads that are jobs, not windows
+
+`codex exec`, and OpenAI's Codex plugin for Claude Code (`/codex:review`, `/codex:rescue`), run Codex threads with your Codex settings, Kampung included. Nobody sits at those threads, so Kampung's hooks leave them alone: they are not listed, do not refill the loop guard, and are not told about mail. The same goes for any Codex thread without a transcript.
+
+When you open one yourself with `codex resume`, such as a conversation moved over with `/codex:transfer`, it is a normal window again. Kampung cannot tell that from `codex exec resume`, so a run continued that way counts as a window too.
+
+Such a job can still use Kampung if you ask it to message a peer. Nobody is there to approve the tool call, so let Kampung's tools run without asking, with the `default_tools_approval_mode` setting described above. It is then listed as a background session and is never woken. It reads only mail sent to its own `#xx` while a window is live in the same mailbox; with no live window, its `inbox` call reads the mailbox's mail. This needs the hooks approved in Codex (`/hooks`); without them, Kampung cannot tell a job from a window.
 
 ### Find where a woken Codex thread did its work
 

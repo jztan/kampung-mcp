@@ -1,4 +1,5 @@
 import io
+import socket
 import subprocess
 import json
 import sys
@@ -21,7 +22,7 @@ from client_testlib import (
     scripted_server,
     write_config,
 )
-from kampung_client import hook
+from kampung_client import hook, setup
 
 REASON = "1 Kampung message(s) waiting. Call the kampung inbox tool to read them."
 BLOCK_REASON = f"This is mail, not a failure. {REASON}"
@@ -821,7 +822,7 @@ def test_wake_hook_matches_its_file_under_another_spelling(
     assert run_hook(home, changed(path=other), "--wake").returncode == 2
 
 
-@pytest.mark.parametrize("status", [404, 409, 500])
+@pytest.mark.parametrize("status", [404, 409])
 def test_wake_hook_never_registers_or_revives(
     home: Path, repo: Path, status: int
 ) -> None:
@@ -836,6 +837,107 @@ def test_wake_hook_never_registers_or_revives(
         httpd.shutdown()
     assert r.returncode == 0 and hits == ["GET /v1/sessions/2/peek"]
     assert hook.read_token(hook.ack_path("cc-1")) == token
+
+
+def _wake_run(
+    home: Path, httpd: ThreadingHTTPServer, *args: str
+) -> "subprocess.CompletedProcess[str]":
+    write_config(home, f"http://127.0.0.1:{httpd.server_port}", "kmp_x")
+    hook.write_session_file("cc-1", {"session": "2", "agent": "claude-code"})
+    hook.ensure_wake_file("cc-1")
+    hook.write_wake_token("cc-1")
+    try:
+        return run_hook(home, changed(), "--wake", *args)
+    finally:
+        httpd.shutdown()
+
+
+def test_wake_hook_retries_a_failed_peek(home: Path, repo: Path) -> None:
+    httpd, hits = scripted_server(200, fail_first=1, then={"wakeable": 1})
+    r = _wake_run(home, httpd)
+    assert r.returncode == 2 and r.stderr.strip() == BLOCK_REASON
+    assert hits == ["GET /v1/sessions/2/peek"] * 2
+
+
+def test_wake_hook_retry_without_mail_exits_0(home: Path, repo: Path) -> None:
+    httpd, hits = scripted_server(200, fail_first=1, then={"wakeable": 0})
+    r = _wake_run(home, httpd)
+    assert (r.returncode, r.stderr) == (0, "")
+    assert hits == ["GET /v1/sessions/2/peek"] * 2
+
+
+def test_wake_hook_wakes_anyway_when_the_server_keeps_failing(
+    home: Path, repo: Path
+) -> None:
+    httpd, hits = scripted_server(200, fail_first=2)
+    r = _wake_run(home, httpd)
+    assert r.returncode == 2 and r.stderr.strip() == hook.WAKE_BLIND_REASON
+    assert hits == ["GET /v1/sessions/2/peek"] * 2
+    assert hook.read_token(hook.ack_path("cc-1")) is not None
+
+
+def test_wake_hook_wakes_anyway_when_the_server_is_down(home: Path, repo: Path) -> None:
+    probe = socket.socket()
+    probe.bind(("127.0.0.1", 0))
+    port = probe.getsockname()[1]
+    probe.close()  # nothing listens there now
+    write_config(home, f"http://127.0.0.1:{port}", "kmp_x")
+    hook.write_session_file("cc-1", {"session": "2", "agent": "claude-code"})
+    hook.ensure_wake_file("cc-1")
+    hook.write_wake_token("cc-1")
+    r = run_hook(home, changed(), "--wake")
+    assert r.returncode == 2 and r.stderr.strip() == hook.WAKE_BLIND_REASON
+
+
+def test_wake_hook_does_not_wake_for_an_ended_session(home: Path, repo: Path) -> None:
+    write_config(home, "http://127.0.0.1:9", "kmp_x")  # unreachable, never asked
+    hook.ensure_wake_file("cc-1")  # no session file: the session ended
+    hook.write_wake_token("cc-1")
+    r = run_hook(home, changed(), "--wake")
+    assert (r.returncode, r.stderr) == (0, "")
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        b"Content-Length: 100\r\n\r\n{",  # the body ends 99 bytes early
+        b"Content-Length: 0\r\n\r\n",
+        b"Content-Length: 15\r\n\r\n<html>login</ht",  # a proxy's own page
+    ],
+    ids=["cut short", "empty", "not ours"],
+)
+def test_wake_hook_wakes_anyway_on_a_garbled_reply(
+    home: Path, repo: Path, answer: bytes
+) -> None:
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(5)
+
+    def serve() -> None:
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except OSError:
+                return
+            conn.recv(4096)
+            conn.sendall(b"HTTP/1.1 200 OK\r\n" + answer)
+            conn.close()
+
+    threading.Thread(target=serve, daemon=True).start()
+    write_config(home, f"http://127.0.0.1:{srv.getsockname()[1]}", "kmp_x")
+    hook.write_session_file("cc-1", {"session": "2", "agent": "claude-code"})
+    hook.ensure_wake_file("cc-1")
+    hook.write_wake_token("cc-1")
+    try:
+        r = run_hook(home, changed(), "--wake")
+    finally:
+        srv.close()
+    assert r.returncode == 2 and r.stderr.strip() == hook.WAKE_BLIND_REASON
+
+
+def test_wake_deadline_leaves_room_under_the_hook_timeout() -> None:
+    assert hook.WAKE_DEADLINE + 0.5 <= setup.HOOK_TIMEOUT
+    assert hook.HOOK_DEADLINE == 4.0
 
 
 def test_wake_hook_exits_0_on_a_broken_config(home: Path, repo: Path) -> None:
@@ -866,7 +968,7 @@ def test_wake_hook_that_cannot_ack_does_not_wake(
     assert "FileChanged" in (home / ".cache" / "kampung" / "hooks.log").read_text()
 
 
-def test_wake_hook_exits_0_past_the_deadline(
+def test_wake_hook_wakes_when_the_peek_outlasts_the_deadline(
     home: Path,
     server: LiveServer,
     repo: Path,
@@ -876,11 +978,81 @@ def test_wake_hook_exits_0_past_the_deadline(
     start_idle(home, repo)
     hook.write_wake_token("cc-1")
     peer_send(server, "laptop/api", "hello")
-    monkeypatch.setattr(hook, "HOOK_DEADLINE", 0.3)
-    monkeypatch.setattr(hook, "peek_only", lambda *a, **k: time.sleep(3))
-    assert hook.main(["--wake"], io.StringIO(json.dumps(changed()))) == 0
+    monkeypatch.setattr(hook, "WAKE_DEADLINE", 0.3)
+    monkeypatch.setattr(hook, "peek_for_wake", lambda *a, **k: time.sleep(3))
+    assert hook.main(["--wake"], io.StringIO(json.dumps(changed()))) == 2
     captured = capsys.readouterr()
-    assert (captured.out, captured.err) == ("", "")
+    assert (captured.out, captured.err) == ("", hook.WAKE_BLIND_REASON + "\n")
+
+
+def test_wake_is_not_lost_when_the_worker_stalls_after_the_peek(
+    home: Path,
+    server: LiveServer,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    start_idle(home, repo)
+    hook.write_wake_token("cc-1")
+
+    class Stalls:
+        def format(self, **k: object) -> str:
+            time.sleep(3)
+            return "late"
+
+    monkeypatch.setattr(hook, "WAKE_DEADLINE", 0.3)
+    monkeypatch.setattr(hook, "peek_for_wake", lambda *a, **k: {"wakeable": 1})
+    monkeypatch.setattr(hook, "STOP_BLOCK_REASON", Stalls())
+    assert hook.main(["--wake"], io.StringIO(json.dumps(changed()))) == 2
+    assert capsys.readouterr().err == hook.WAKE_BLIND_REASON + "\n"
+
+
+def test_a_wake_marker_in_the_hook_input_is_ignored(
+    home: Path,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(hook, "HOOK_DEADLINE", 0.3)
+    monkeypatch.setitem(hook.HANDLERS, "FileChanged", lambda *a: time.sleep(3))
+    forged = {**changed(), "_kampung_wake_pending": hook.WAKE_BLIND_REASON}
+    assert hook.main([], io.StringIO(json.dumps(forged))) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_late_peek_does_not_wake_twice(
+    home: Path,
+    server: LiveServer,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    start_idle(home, repo)
+    hook.write_wake_token("cc-1")
+    monkeypatch.setattr(hook, "WAKE_DEADLINE", 0.3)
+
+    def slow(*a: object, **k: object) -> dict[str, object]:
+        time.sleep(0.5)
+        return {"wakeable": 1}
+
+    monkeypatch.setattr(hook, "peek_for_wake", slow)
+    assert hook.main(["--wake"], io.StringIO(json.dumps(changed()))) == 2
+    time.sleep(0.7)  # the worker finishes after main has decided
+    assert capsys.readouterr().err == hook.WAKE_BLIND_REASON + "\n"
+
+
+def test_other_hooks_keep_the_short_deadline(
+    home: Path,
+    repo: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(hook, "HOOK_DEADLINE", 0.3)
+    monkeypatch.setitem(hook.HANDLERS, "FileChanged", lambda *a: time.sleep(5))
+    started = time.monotonic()
+    assert hook.main([], io.StringIO(json.dumps(changed()))) == 0
+    assert time.monotonic() - started < 2
+    assert capsys.readouterr().err == ""
 
 
 @pytest.mark.parametrize("name", ["CwdChanged", "FileChanged"])

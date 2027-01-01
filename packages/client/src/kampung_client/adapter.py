@@ -296,7 +296,11 @@ class SessionResolver:
                 "repo": hook.repo_name(cwd),
                 "hooks": True,
                 "agent_session_id": agent_session_id,
-                **({"background": True} if hook.in_background(self.agent) else {}),
+                **(
+                    {"background": True}
+                    if hook.in_background(self.agent, agent_session_id)
+                    else {}
+                ),
                 **(
                     {"idle_wake": True}
                     if hook.idle_wake_on(self.agent, agent_session_id)
@@ -326,7 +330,13 @@ class SessionResolver:
                 return self._data
             self.bound = agent_session_id
             found = hook.read_session_file(agent_session_id)
-            if found is None or found.get("hooks") is not True:
+            # A window's thread the plugin continues as a job registers again,
+            # in the background, and a job's thread a person opened registers
+            # as a window if its SessionStart hook could not.
+            moved = found is not None and bool(
+                found.get("background")
+            ) != hook.codex_job(agent_session_id)
+            if found is None or found.get("hooks") is not True or moved:
                 found = hook.register(
                     self.agent,
                     self.cwd,
@@ -1161,6 +1171,8 @@ class CodexWaker:
             try:
                 found = await asyncio.to_thread(self.resolver.target)
                 thread = self.resolver.bound
+                if thread is not None and hook.codex_job(thread):
+                    found = None  # a job, not a window: nobody is there to wake
                 if found is not None and thread is not None:
                     if found.get("session") != watching:
                         watching, notified = found.get("session"), None
@@ -1174,7 +1186,9 @@ class CodexWaker:
                     # So hold what was announced while busy: mail still unread
                     # when the turn ends then counts as new. A count (older
                     # servers) may only fall meanwhile.
-                    busy = hook.turn_active(thread)
+                    # A thread that became a job during the wait above is held
+                    # the same way.
+                    busy = hook.turn_active(thread) or hook.codex_job(thread)
                     rose = rose and not busy
                     # A failed queue retries on the next rise.
                     if not busy:

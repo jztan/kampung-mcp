@@ -19,7 +19,11 @@
 # skipped, not audited.
 #
 # Keep any ignore list here (pass --ignore-vuln ID), so local preflight and CI
-# cannot drift. There are currently no ignored vulnerabilities.
+# cannot drift. Ignored today:
+#   - CVE-2026-137940 (pillow 13.0.0, no fixed release yet, 2026-12-31): a
+#     crafted TIFF can crash a program that divides with PIL.ImageMath.
+#     Nothing here uses ImageMath, and images are opened as PNG or JPEG only.
+#     Remove it once Pillow ships a fix.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -31,4 +35,5 @@ uv export --frozen --no-dev --no-emit-workspace --all-packages \
 exec uvx --quiet pip-audit==2.10.1 \
   --vulnerability-service osv \
   --requirement "$req" --no-deps --disable-pip --strict \
-  --progress-spinner off "$@"
+  --progress-spinner off \
+  --ignore-vuln CVE-2026-137940 "$@"

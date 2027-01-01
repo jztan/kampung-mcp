@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.client
 import importlib.metadata
 import ipaddress
 import json
@@ -36,6 +37,13 @@ _NAME_BAD = re.compile(r"[^A-Za-z0-9._-]")
 
 HTTP_TIMEOUT = 2.0
 HOOK_DEADLINE = 4.0
+# The wake hook is async, so nobody waits on it: it may take longer. 0.7 s
+# stays for interpreter startup under Claude Code's 5 s hook timeout.
+WAKE_DEADLINE = 4.3
+WAKE_PEEK_TRIES = 2  # peeks the wake hook makes before it gives up
+WAKE_PENDING = (
+    "_kampung_wake_pending"  # event key: the wake `main` owes at the deadline
+)
 NUDGE_INTERVAL = 30.0  # seconds between mid-turn peeks per session
 # A Codex turn mark with no hook activity for this long counts as idle: an
 # interrupted turn may never fire Stop.
@@ -77,6 +85,11 @@ STOP_REASON = (
 )
 # Claude Code shows a Stop block to the user as "Stop hook error: <reason>".
 STOP_BLOCK_REASON = f"This is mail, not a failure. {STOP_REASON}"
+# The wake hook could not ask the server, so it does not know how many.
+WAKE_BLIND_REASON = (
+    "This is mail, not a failure. Kampung mail may be waiting. "
+    "Call the kampung inbox tool to read it."
+)
 LOG_MAX_BYTES = 1024 * 1024  # hooks.log rolls to hooks.log.1 at this size
 
 
@@ -693,6 +706,7 @@ def sweep_stale_files() -> int:
             delete_wake_files(path.stem)
             removed += 1
     _sweep_orphan_wake_files(now)
+    _sweep_codex_jobs(now)
     return removed
 
 
@@ -755,7 +769,13 @@ def api(
         if e.code >= 500:
             raise HttpStatusError(f"{method} {path}: HTTP {e.code}", e.code) from e
         return e.code, _json(e.read())
-    except (urllib.error.URLError, OSError, TimeoutError) as e:
+    except (
+        urllib.error.URLError,
+        OSError,
+        TimeoutError,
+        http.client.HTTPException,
+    ) as e:
+        # HTTPException: a reply cut short or garbled on a flaky link.
         raise HookError(f"{method} {path}: {e}") from e
 
 
@@ -767,11 +787,14 @@ def _json(raw: bytes) -> dict[str, object]:
     return data if isinstance(data, dict) else {}
 
 
-def in_background(agent: str) -> bool:
-    """Whether this runs in a Claude Code background session (claude --bg,
+def in_background(agent: str, agent_session_id: object = None) -> bool:
+    """Whether nobody watches this session: a Codex job (see is_codex_job),
+    or a Claude Code background session (claude --bg,
     /background, a background agent). Claude Code sets CLAUDE_JOB_DIR only
     there; such a session cannot get Channels push. Only Claude Code counts:
     a codex started from that session's shell inherits the variable."""
+    if agent == "codex":
+        return isinstance(agent_session_id, str) and codex_job(agent_session_id)
     return agent == "claude-code" and bool(os.environ.get("CLAUDE_JOB_DIR"))
 
 
@@ -803,7 +826,7 @@ def register(
     }
     if agent_session_id is not None:
         body["agent_session_id"] = agent_session_id
-    background = in_background(agent)
+    background = in_background(agent, agent_session_id)
     if background:
         # Sent only when set: a server before 0.4 ignores it either way.
         body["background"] = True
@@ -1085,6 +1108,86 @@ def on_session_start(event: Event, clock: _Clock) -> dict[str, object] | None:
             "additionalContext": CODEX_START_CONTEXT,
         }
     }
+
+
+# A Codex thread another program runs as a job is not a window someone uses.
+# OpenAI's Codex plugin for Claude Code names itself as the thread's
+# originator; its review threads have no transcript. The originator alone is
+# not enough: it stays when a person opens such a thread with `codex resume`
+# (or a fork of it). Only the plugin's own processes have its variable.
+# `codex exec` names itself too, and starts its own thread; anyone who opens
+# that thread later resumes it.
+JOB_ORIGINATOR = "Claude Code"
+JOB_ENV = "CODEX_COMPANION_SESSION_ID"
+EXEC_ORIGINATOR = "codex_exec"
+MARKER_TRIES = 5
+JOB_META_BYTES = 1024 * 1024  # the first line holds the base instructions too
+
+
+def is_codex_job(event: Event) -> bool:
+    """Whether this Codex thread is a job, not a window. When unsure (no
+    transcript_path, a file that is missing or reads oddly), it is a window."""
+    if _agent(event) != "codex" or "transcript_path" not in event:
+        return False
+    path = event["transcript_path"]
+    if path is None:
+        return True
+    try:
+        with open(str(path), "rb") as f:
+            meta = json.loads(f.readline(JOB_META_BYTES))
+        originator = meta["payload"]["originator"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
+    if originator == JOB_ORIGINATOR:
+        return bool(os.environ.get(JOB_ENV))
+    if originator == EXEC_ORIGINATOR:
+        source = event.get("source")
+        if event.get("hook_event_name") == "SessionStart" and source != "compact":
+            return source == "startup"
+        # As its start said. A long run fires SessionStart again, mid-turn, each
+        # time Codex compacts it.
+        return codex_job(str(event.get("session_id")))
+    return False
+
+
+def codex_jobs_dir() -> Path:
+    return cache_dir() / "codex-jobs"
+
+
+def _job_path(sid: str) -> Path:
+    return codex_jobs_dir() / _wake_name(sid)
+
+
+def mark_codex_job(sid: str) -> None:
+    """Tell the adapter, which sees only the thread's id, that it is a job."""
+    path = _job_path(sid)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch()
+
+
+def unmark_codex_job(event: Event) -> None:
+    """A person has opened what was a job's thread: it is a window now."""
+    path = _job_path(str(event.get("session_id")))
+    for _ in range(MARKER_TRIES):
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except OSError:  # Windows, while another program has the file open
+            time.sleep(0.05)
+    # Still there: never fail a window's hook over this.
+
+
+def codex_job(sid: str) -> bool:
+    return _job_path(sid).is_file()
+
+
+def _sweep_codex_jobs(now: float) -> None:
+    try:
+        for path in codex_jobs_dir().iterdir():
+            if now - path.stat().st_mtime > SESSION_FILE_MAX_AGE:
+                path.unlink(missing_ok=True)
+    except OSError:
+        return  # no folder: no job ran here
 
 
 def _turn_path(sid: str) -> Path:
@@ -1782,7 +1885,25 @@ def peek_only(event: Event, clock: _Clock) -> dict[str, object] | None:
         return None
     path = f"/v1/sessions/{data['session']}/peek"
     status, body = api("GET", path, None, clock.timeout())
-    return body if status == 200 else None
+    if status != 200:
+        return None
+    if "wakeable" not in body:  # empty, or a proxy's own page: not "no mail"
+        raise HookError(f"GET {path}: not a peek answer")
+    return body
+
+
+def peek_for_wake(event: Event, clock: _Clock) -> dict[str, object] | None:
+    """peek_only, tried again after a network error, a 5xx or a garbled answer, up to
+    WAKE_PEEK_TRIES times; the last such error is raised. None (no session file,
+    or the server refused) is never retried."""
+    error: HookError | None = None
+    for _ in range(WAKE_PEEK_TRIES):
+        try:
+            return peek_only(event, clock)
+        except HookError as e:
+            error = e
+    assert error is not None
+    raise error
 
 
 def on_cwd_changed(event: Event, clock: _Clock) -> dict[str, object] | None:
@@ -1810,18 +1931,32 @@ def on_file_changed(event: Event, clock: _Clock) -> dict[str, object] | None:
         return None
     if not idle_wake_on(_agent(event), sid) or not _same_file(changed, wake_path(sid)):
         return None
-    # Ack first: any failure from here on exits 0, so a change that was not
-    # acked never also wakes, and the adapter's fallback cannot double it.
+    # Ack first: a change that was not acked never also wakes, and the
+    # adapter's fallback cannot double it.
     write_ack(sid)
-    body = peek_only(event, clock)
+    # What `main` wakes with if the deadline passes before this returns. It is
+    # never cleared on the way to a wake, so a worker that is a moment from
+    # raising Wake at the deadline still leaves it set.
+    event[WAKE_PENDING] = WAKE_BLIND_REASON
+    try:
+        body = peek_for_wake(event, clock)
+    except HookError:
+        # The adapter saw wakeable mail and the ack is written: a wake lost
+        # here is lost for good, while a spurious one costs an empty inbox.
+        raise Wake(WAKE_BLIND_REASON) from None
     wakeable = int(str(body.get("wakeable", 0))) if body else 0
     if wakeable > 0:
         raise Wake(STOP_BLOCK_REASON.format(n=wakeable))
+    event[WAKE_PENDING] = None  # no mail: nothing to wake for
     return None
 
 
 def on_session_end(event: Event, clock: _Clock) -> None:
     sid = str(event["session_id"])
+    job = _agent(event) == "codex" and codex_job(sid)
+    if job and read_session_file(sid) is None:
+        _job_path(sid).unlink(missing_ok=True)
+        return  # it never called a Kampung tool: nothing to end
     _nudge_path(event).unlink(missing_ok=True)
     end_turn(sid)
     delete_wake_files(sid)
@@ -1830,7 +1965,12 @@ def on_session_end(event: Event, clock: _Clock) -> None:
     # Local cleanup first: if the HTTP call outlives the deadline, the file
     # must not be left behind for an ended session.
     delete_session_file(sid)
-    api("POST", f"/v1/sessions/{data['session']}/end", None, clock.timeout())
+    path = f"/v1/sessions/{data['session']}/end"
+    status, _ = api("POST", path, None, clock.timeout())
+    # Last: a job whose session did not end must not become wakeable. The
+    # sweep removes a marker left behind.
+    if job and status < 500:
+        _job_path(sid).unlink(missing_ok=True)
 
 
 HANDLERS: dict[str, Callable[[Event, _Clock], dict[str, object] | None]] = {
@@ -1903,10 +2043,13 @@ def main(argv: list[str] | None = None, stdin: TextIO | None = None) -> int:
         if not isinstance(event, dict):
             raise HookError("hook input is not a JSON object")
         name = str(event.get("hook_event_name", "unknown"))
+        if args.wake and name == "FileChanged":
+            deadline = WAKE_DEADLINE
         handler = HANDLERS.get(name)
         if handler is None:
             return 0
         event.pop("_kampung_output", None)  # only a handler may set it
+        event.pop(WAKE_PENDING, None)
         event["_kampung_agent"] = agent
         event["_kampung_idle_wake"] = args.idle_wake
         event["_kampung_wake"] = args.wake
@@ -1919,6 +2062,12 @@ def main(argv: list[str] | None = None, stdin: TextIO | None = None) -> int:
             # Its own argument: a thread that starts after the deadline must
             # not pick up the copy made below.
             try:
+                # SessionEnd still runs: it ends a session the adapter made.
+                if name != "SessionEnd" and agent == "codex":
+                    if is_codex_job(event):
+                        mark_codex_job(str(event["session_id"]))
+                        return
+                    unmark_codex_job(event)
                 result.append(handler(event, clock))
             except BaseException as e:  # noqa: BLE001 - reported below
                 errors.append(e)
@@ -1930,6 +2079,9 @@ def main(argv: list[str] | None = None, stdin: TextIO | None = None) -> int:
             # Decide once: the worker may still write to the event it holds,
             # so the turn check and the fallback print below read one copy.
             event = dict(event)
+            owed = event.get(WAKE_PENDING)
+            if args.wake and isinstance(owed, str):
+                raise Wake(owed)
             if (
                 agent == "codex"
                 and name == "Stop"

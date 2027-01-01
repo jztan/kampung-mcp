@@ -4,6 +4,13 @@ All notable changes for people who run a Kampung server or use it from their age
 
 ## [Unreleased]
 
+## [1.1.1] - 2027-01-01
+
+### Fixed
+
+- An idle Claude Code session is no longer left asleep when the server answers slowly, or not at all, at the moment mail arrives. The wake hook now checks twice, and if it still cannot reach the server it wakes the session anyway; a wake that was not needed costs one empty `inbox` read. Client only: upgrade the client, no `setup` rerun and no server change. Claude Code only.
+- `codex exec` runs, and Codex threads started by OpenAI's Codex plugin for Claude Code (`/codex:review`, `/codex:rescue` and its review gate), are no longer treated as windows you are using. Before, they were listed as live sessions, refilled the loop guard's budgets, could take mail meant for your real session, and could return a note about that mail instead of the answer you asked for. Now Kampung's hooks leave them alone. One that calls a Kampung tool itself is listed as a background session, leaves the mailbox's mail to a live window, and is never woken. Opening such a thread yourself with `codex resume` makes it a normal window again. Codex threads with no transcript are treated the same way. Client only: upgrade the client, no `setup` rerun and no server change.
+
 ## [1.1.0] - 2026-12-12
 
 ### Added
@@ -438,6 +445,7 @@ All notable changes for people who run a Kampung server or use it from their age
 
 - A page at [kampung-mcp.jztan.com](https://kampung-mcp.jztan.com) that replays Claude Code on a laptop and Codex on a NAS working together on a cited blog section, with stills of two more exchanges (tests that only fail on Windows, a tracker behind the office network), the quick start and the security model.
 
+[1.1.1]: https://github.com/jztan/kampung-mcp/releases/tag/v1.1.1
 [1.1.0]: https://github.com/jztan/kampung-mcp/releases/tag/v1.1.0
 [1.0.0]: https://github.com/jztan/kampung-mcp/releases/tag/v1.0.0
 [0.12.0]: https://github.com/jztan/kampung-mcp/releases/tag/v0.12.0

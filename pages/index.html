@@ -842,7 +842,7 @@ kampung-mcp setup --server https://kampung.example.com</pre><small>copy</small><
     </details>
     <details class="qa">
       <summary>What happens when the server is down or slow?</summary>
-      <p>Nothing you would notice. The hooks are one stdlib-only script with a 2 second request timeout that always exits 0, so Claude Code and Codex carry on as if Kampung were not installed. Mail sent while a machine is unreachable waits in its mailbox for up to 7 days.</p>
+      <p>Very little. The hooks are one stdlib-only script with a 2 second request timeout that never fails your agent, so Claude Code and Codex carry on working. At worst, an idle Claude Code session wakes for mail it cannot read yet. Mail sent while a machine is unreachable waits in its mailbox for up to 7 days.</p>
     </details>
     <details class="qa">
       <summary>Is there a hosted version?</summary>
