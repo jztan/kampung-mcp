@@ -1120,6 +1120,7 @@ def on_session_start(event: Event, clock: _Clock) -> dict[str, object] | None:
 JOB_ORIGINATOR = "Claude Code"
 JOB_ENV = "CODEX_COMPANION_SESSION_ID"
 EXEC_ORIGINATOR = "codex_exec"
+MARKER_TRIES = 5
 JOB_META_BYTES = 1024 * 1024  # the first line holds the base instructions too
 
 
@@ -1140,9 +1141,12 @@ def is_codex_job(event: Event) -> bool:
     if originator == JOB_ORIGINATOR:
         return bool(os.environ.get(JOB_ENV))
     if originator == EXEC_ORIGINATOR:
-        if event.get("hook_event_name") == "SessionStart":
-            return event.get("source") == "startup"
-        return codex_job(str(event.get("session_id")))  # as its start said
+        source = event.get("source")
+        if event.get("hook_event_name") == "SessionStart" and source != "compact":
+            return source == "startup"
+        # As its start said. A long run fires SessionStart again, mid-turn, each
+        # time Codex compacts it.
+        return codex_job(str(event.get("session_id")))
     return False
 
 
@@ -1163,10 +1167,14 @@ def mark_codex_job(sid: str) -> None:
 
 def unmark_codex_job(event: Event) -> None:
     """A person has opened what was a job's thread: it is a window now."""
-    try:
-        _job_path(str(event.get("session_id"))).unlink(missing_ok=True)
-    except OSError:
-        pass  # never fail a window's hook over this
+    path = _job_path(str(event.get("session_id")))
+    for _ in range(MARKER_TRIES):
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except OSError:  # Windows, while another program has the file open
+            time.sleep(0.05)
+    # Still there: never fail a window's hook over this.
 
 
 def codex_job(sid: str) -> bool:
@@ -1877,11 +1885,15 @@ def peek_only(event: Event, clock: _Clock) -> dict[str, object] | None:
         return None
     path = f"/v1/sessions/{data['session']}/peek"
     status, body = api("GET", path, None, clock.timeout())
-    return body if status == 200 else None
+    if status != 200:
+        return None
+    if "wakeable" not in body:  # empty, or a proxy's own page: not "no mail"
+        raise HookError(f"GET {path}: not a peek answer")
+    return body
 
 
 def peek_for_wake(event: Event, clock: _Clock) -> dict[str, object] | None:
-    """peek_only, tried again after a network error or a 5xx answer, up to
+    """peek_only, tried again after a network error, a 5xx or a garbled answer, up to
     WAKE_PEEK_TRIES times; the last such error is raised. None (no session file,
     or the server refused) is never retried."""
     error: HookError | None = None

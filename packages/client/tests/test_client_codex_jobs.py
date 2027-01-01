@@ -1,11 +1,13 @@
 """Codex threads that OpenAI's plugin for Claude Code starts are jobs, not
 windows: Kampung must not register, refill, nudge or wake them."""
 
+import asyncio
 import json
 import os
 import subprocess
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -18,8 +20,8 @@ from client_testlib import (
     run_hook,
     write_config,
 )
-from kampung_client import hook
-from kampung_client.adapter import SessionResolver
+from kampung_client import adapter, hook
+from kampung_client.adapter import CodexWaker, SessionResolver
 from test_client_codex_wake import call_inbox, calls, codex_start, fake_codex
 
 MISSING = object()
@@ -184,6 +186,29 @@ def test_hooks_do_nothing_for_codex_exec(
     assert db_query(server, BACKGROUND) == []
 
 
+def test_an_exec_run_that_compacts_stays_a_job(
+    home: Path, server: LiveServer, repo: Path, tmp_path: Path
+) -> None:
+    # Codex fires SessionStart again after it shortens a long thread.
+    path = transcript(tmp_path, "codex_exec")
+    fire(home, repo, "SessionStart", path, companion="", source="startup")
+    for r in exec_events(home, repo, path, "compact"):
+        assert (r.returncode, r.stdout, r.stderr) == (0, "", "")
+    assert hook.codex_job("job-1")
+    assert db_query(server, BACKGROUND) == []
+
+
+def test_a_resumed_exec_thread_that_compacts_stays_a_window(
+    home: Path, server: LiveServer, repo: Path, tmp_path: Path
+) -> None:
+    path = transcript(tmp_path, "codex_exec")
+    fire(home, repo, "SessionStart", path, companion="", source="startup")
+    fire(home, repo, "SessionStart", path, companion="", source="resume")
+    exec_events(home, repo, path, "compact")
+    assert not hook.codex_job("job-1")
+    assert db_query(server, BACKGROUND) == [(0,)]
+
+
 def test_an_exec_thread_a_person_resumes_is_a_window(
     home: Path, server: LiveServer, repo: Path, tmp_path: Path
 ) -> None:
@@ -306,3 +331,76 @@ def test_the_marker_stays_when_the_end_call_fails(
     write_config(home, "http://127.0.0.1:9", "kmp_x")
     fire(home, repo, "SessionEnd", None)
     assert hook.codex_job("job-1")
+
+
+def test_a_resumed_job_leaves_the_background_even_if_its_start_was_missed(
+    home: Path, server: LiveServer
+) -> None:
+    # The hook drops the marker, then fails to register (server down): the
+    # session file still says background.
+    hook.mark_codex_job("job-1")
+    resolver = SessionResolver("codex", "/w/api", wait=0)
+    resolver.bind("job-1")
+    assert db_query(server, BACKGROUND) == [(1,)]
+    hook.unmark_codex_job({"session_id": "job-1"})
+    resolver.bind("job-1")
+    assert db_query(server, BACKGROUND) == [(0,)]
+
+
+def test_a_thread_that_becomes_a_job_during_a_peek_is_not_woken(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    resolver = SessionResolver("codex", "/w/api", wait=0)
+    resolver.bound = "job-1"
+    monkeypatch.setattr(resolver, "target", lambda: {"session": "1"})
+    waker = CodexWaker(resolver, "/bin/false")
+    peeks = 0
+
+    async def get(session: object) -> tuple[dict[str, object], bool]:
+        nonlocal peeks
+        peeks += 1
+        if peeks == 1:
+            hook.mark_codex_job("job-1")  # the plugin takes the thread over
+        return {"waiting": 1, "wakeable": 1, "newest": "msg_a"}, False
+
+    queued: list[int] = []
+    polls = 0
+
+    async def fake_queue(thread: str, wakeable: int, address: str) -> None:
+        queued.append(polls)
+
+    async def fake_sleep(seconds: float) -> None:
+        nonlocal polls
+        polls += 1
+        if polls == 2:
+            hook.unmark_codex_job({"session_id": "job-1"})  # a window again
+        if polls >= 4:
+            raise asyncio.CancelledError
+
+    fake_asyncio = SimpleNamespace(**vars(asyncio))
+    fake_asyncio.sleep = fake_sleep
+    monkeypatch.setattr(adapter, "asyncio", fake_asyncio)
+    monkeypatch.setattr(waker.source, "get", get)
+    monkeypatch.setattr(waker, "_queue", fake_queue)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(waker.poll())
+    assert queued == [2]  # not while it was a job, once when it was a window
+
+
+def test_a_marker_held_open_for_a_moment_is_still_removed(
+    home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Windows refuses to delete a file another program (a scanner) has open.
+    hook.mark_codex_job("job-1")
+    real = Path.unlink
+    tries: list[Path] = []
+
+    def busy(self: Path, missing_ok: bool = False) -> None:
+        tries.append(self)
+        if len(tries) < 3:
+            raise PermissionError("in use")
+        real(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", busy)
+    hook.unmark_codex_job({"session_id": "job-1"})
+    assert not hook.codex_job("job-1")

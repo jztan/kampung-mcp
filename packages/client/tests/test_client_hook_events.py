@@ -897,7 +897,18 @@ def test_wake_hook_does_not_wake_for_an_ended_session(home: Path, repo: Path) ->
     assert (r.returncode, r.stderr) == (0, "")
 
 
-def test_wake_hook_wakes_anyway_on_a_truncated_reply(home: Path, repo: Path) -> None:
+@pytest.mark.parametrize(
+    "answer",
+    [
+        b"Content-Length: 100\r\n\r\n{",  # the body ends 99 bytes early
+        b"Content-Length: 0\r\n\r\n",
+        b"Content-Length: 15\r\n\r\n<html>login</ht",  # a proxy's own page
+    ],
+    ids=["cut short", "empty", "not ours"],
+)
+def test_wake_hook_wakes_anyway_on_a_garbled_reply(
+    home: Path, repo: Path, answer: bytes
+) -> None:
     srv = socket.socket()
     srv.bind(("127.0.0.1", 0))
     srv.listen(5)
@@ -909,8 +920,8 @@ def test_wake_hook_wakes_anyway_on_a_truncated_reply(home: Path, repo: Path) -> 
             except OSError:
                 return
             conn.recv(4096)
-            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{")
-            conn.close()  # the body ends 99 bytes early
+            conn.sendall(b"HTTP/1.1 200 OK\r\n" + answer)
+            conn.close()
 
     threading.Thread(target=serve, daemon=True).start()
     write_config(home, f"http://127.0.0.1:{srv.getsockname()[1]}", "kmp_x")
